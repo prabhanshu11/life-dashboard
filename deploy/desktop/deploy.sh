@@ -42,6 +42,8 @@ cp "$REPO_DIR/deploy/desktop/life-finance-sync.service" "$UNIT_DIR/"
 cp "$REPO_DIR/deploy/desktop/life-finance-sync.timer" "$UNIT_DIR/"
 cp "$REPO_DIR/deploy/desktop/life-statements-sync.service" "$UNIT_DIR/"
 cp "$REPO_DIR/deploy/desktop/life-statements-sync.timer" "$UNIT_DIR/"
+cp "$REPO_DIR/deploy/desktop/life-exercise-sync.service" "$UNIT_DIR/"
+cp "$REPO_DIR/deploy/desktop/life-exercise-sync.timer" "$UNIT_DIR/"
 systemctl --user daemon-reload
 systemctl --user enable --now "$UNIT_NAME"
 systemctl --user restart "$UNIT_NAME"
@@ -49,6 +51,8 @@ systemctl --user restart "$UNIT_NAME"
 systemctl --user enable --now life-finance-sync.timer
 # Statements poller: daily 07:10, after a fresh finance sync (Wants/After in the unit).
 systemctl --user enable --now life-statements-sync.timer
+# Exercise · Future: bot links + YouTube likes -> judged (Sonnet), kept ones on /mnt/pi-hdd. Every 10 min.
+systemctl --user enable --now life-exercise-sync.timer
 
 # (e) wait for health
 echo "==> Waiting for $HEALTH_URL"

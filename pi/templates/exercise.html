@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Exercise · Future · Life OS</title>
+<meta name="description" content="Life-improvement YouTube videos from the bot and from likes: downloaded, summarised, to do later.">
+<!--shell:head-->
+<style>
+.ex-lede { max-width: 65ch; color: var(--ink-2); margin: 0 0 var(--space-5); }
+.ex-filters { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: 0 0 var(--space-5); }
+.ex-chip {
+  min-height: 40px; padding: 8px 14px; border: 1px solid var(--rule); border-radius: 999px;
+  background: transparent; color: var(--ink-2); font: inherit; font-size: var(--text-sm); cursor: pointer;
+}
+.ex-chip[aria-pressed="true"] { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+.ex-list { display: grid; gap: var(--space-5); grid-template-columns: repeat(auto-fill, minmax(min(100%, 380px), 1fr)); }
+.ex-card { border: 1px solid var(--rule); border-radius: var(--radius); background: var(--paper); overflow: hidden;
+           display: flex; flex-direction: column; }
+.ex-media { position: relative; aspect-ratio: 16 / 9; background: var(--paper-2); }
+.ex-media img, .ex-media video { width: 100%; height: 100%; object-fit: cover; display: block; background: #000; }
+.ex-media video { object-fit: contain; }
+.ex-len { position: absolute; right: 8px; bottom: 8px; padding: 2px 6px; border-radius: 3px;
+          background: rgba(0,0,0,.75); color: #fff; font: 12px/1.3 var(--font-mono); }
+.ex-body { padding: var(--space-4); display: flex; flex-direction: column; gap: var(--space-3); flex: 1; }
+.ex-title { font-size: var(--text-lg); font-weight: 600; line-height: 1.25; margin: 0; }
+.ex-meta { display: flex; flex-wrap: wrap; gap: 6px var(--space-2); align-items: center; font-size: var(--text-sm); color: var(--ink-3); }
+.ex-tag { padding: 2px 8px; border-radius: 999px; border: 1px solid var(--rule); color: var(--ink-2); }
+.ex-tag.cat { border-color: var(--accent); color: var(--accent); }
+.ex-summary { margin: 0; color: var(--ink-2); }
+.ex-points { margin: 0; padding-left: 1.2em; display: grid; gap: 4px; }
+.ex-points li { color: var(--ink); }
+.ex-equip { font-size: var(--text-sm); color: var(--ink-3); margin: 0; }
+.ex-actions { display: flex; gap: var(--space-2); margin-top: auto; padding-top: var(--space-2); }
+.ex-btn { flex: 1; min-height: 44px; display: inline-flex; align-items: center; justify-content: center;
+          border: 1px solid var(--rule); border-radius: var(--radius); background: transparent; color: var(--ink);
+          font: inherit; font-weight: 600; text-decoration: none; cursor: pointer; }
+.ex-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.ex-btn[disabled] { opacity: .5; cursor: default; }
+.ex-empty { border: 1px dashed var(--rule); border-radius: var(--radius); padding: var(--space-5); color: var(--ink-2); max-width: 65ch; }
+.ex-empty p { margin: 0 0 var(--space-2); }
+.ex-fold { margin-top: var(--space-7); border-top: 1px solid var(--rule); padding-top: var(--space-4); }
+.ex-fold summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; font-weight: 600; color: var(--ink-2); }
+.ex-fold ul { list-style: none; padding: 0; margin: var(--space-2) 0 0; display: grid; gap: var(--space-3); }
+.ex-fold li { font-size: var(--text-sm); color: var(--ink-3); }
+.ex-fold li a { color: var(--ink); font-weight: 500; }
+.ex-status { font-size: var(--text-sm); color: var(--ink-3); margin: 0 0 var(--space-4); }
+</style>
+</head>
+<body class="shell-doc">
+<!--shell:header-->
+<main>
+  <h1>Exercise · Future</h1>
+  <p class="ex-lede">Videos to do later: the ones from the Telegram bot and from YouTube likes that teach something to do
+    (exercise, mobility, pain, sleep, food, routines). Each one is downloaded to the Pi drive and summarised.</p>
+  <p class="ex-status" id="status">Loading…</p>
+  <div class="ex-filters" id="filters" hidden></div>
+  <div class="ex-list" id="list"></div>
+  <details class="ex-fold" id="skipped-fold" hidden>
+    <summary id="skipped-sum">Skipped</summary>
+    <ul id="skipped"></ul>
+  </details>
+</main>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const len = (s) => { if (!s) return ""; const m = Math.floor(s / 60), x = s % 60; return m >= 60 ? `${Math.floor(m/60)}:${String(m%60).padStart(2,"0")}:${String(x).padStart(2,"0")}` : `${m}:${String(x).padStart(2,"0")}`; };
+  const day = (t) => t ? new Date(t * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short" }) : "";
+  const SRC = { telegram: "Telegram", like: "Liked" };
+  let videos = [], filter = "all";
+
+  function card(v) {
+    const thumb = `https://i.ytimg.com/vi/${encodeURIComponent(v.id)}/hqdefault.jpg`;
+    const pts = (v.key_points || []).map((p) => `<li>${esc(p)}</li>`).join("");
+    const eq = (v.equipment || []).length ? `<p class="ex-equip">Needs: ${esc(v.equipment.join(", "))}</p>` : "";
+    return `<article class="ex-card" data-id="${esc(v.id)}">
+      <div class="ex-media"><img loading="lazy" alt="" src="${thumb}">${v.duration_s ? `<span class="ex-len">${len(v.duration_s)}</span>` : ""}</div>
+      <div class="ex-body">
+        <h2 class="ex-title">${esc(v.title || v.id)}</h2>
+        <div class="ex-meta">
+          ${v.category ? `<span class="ex-tag cat">${esc(v.category)}</span>` : ""}
+          ${(v.sources || []).map((s) => `<span class="ex-tag">${esc(SRC[s] || s)}</span>`).join("")}
+          <span>${esc(v.channel || "")}</span><span>· ${day(v.done_at || v.first_seen)}</span>
+        </div>
+        ${v.summary ? `<p class="ex-summary">${esc(v.summary)}</p>` : ""}
+        ${pts ? `<ol class="ex-points">${pts}</ol>` : ""}
+        ${eq}
+        <div class="ex-actions">
+          ${v.has_video ? `<button type="button" class="ex-btn primary" data-play="${esc(v.id)}">Play</button>` : `<button type="button" class="ex-btn" disabled>Not downloaded</button>`}
+          <a class="ex-btn" href="${esc(v.url)}" target="_blank" rel="noopener">YouTube ↗</a>
+        </div>
+      </div>
+    </article>`;
+  }
+
+  function render() {
+    const kept = videos.filter((v) => v.status === "kept");
+    const cats = [...new Set(kept.map((v) => v.category).filter(Boolean))].sort();
+    const f = $("filters");
+    if (cats.length > 1) {
+      f.hidden = false;
+      f.innerHTML = ["all", ...cats].map((c) => `<button type="button" class="ex-chip" data-cat="${esc(c)}" aria-pressed="${c === filter}">${c === "all" ? `All (${kept.length})` : `${esc(c)} (${kept.filter((v) => v.category === c).length})`}</button>`).join("");
+    } else f.hidden = true;
+    const shown = kept.filter((v) => filter === "all" || v.category === filter);
+    $("list").innerHTML = shown.length ? shown.map(card).join("") : `<div class="ex-empty">
+      <p><strong>Nothing here yet.</strong></p>
+      <p>Send a YouTube link to the Telegram bot (@ship_computer_bot), or like a video on YouTube.
+      Exercise, mobility, sleep and food videos land here within about half an hour, downloaded and summarised.</p></div>`;
+    const pend = videos.filter((v) => v.status === "pending").length;
+    const failed = videos.filter((v) => v.status === "failed").length;
+    $("status").textContent = `${kept.length} kept` + (pend ? ` · ${pend} being checked` : "") + (failed ? ` · ${failed} failed` : "");
+    const skipped = videos.filter((v) => v.status === "skipped" || v.status === "failed");
+    $("skipped-fold").hidden = !skipped.length;
+    $("skipped-sum").textContent = `Skipped (${skipped.length})`;
+    $("skipped").innerHTML = skipped.map((v) => `<li><a href="${esc(v.url)}" target="_blank" rel="noopener">${esc(v.title || v.id)}</a>
+      — ${esc(v.status === "failed" ? "could not process: " + (v.error || "") : v.reason || "")}</li>`).join("");
+  }
+
+  document.addEventListener("click", (e) => {
+    const chip = e.target.closest("[data-cat]");
+    if (chip) { filter = chip.dataset.cat; render(); return; }
+    const play = e.target.closest("[data-play]");
+    if (play) {
+      const media = play.closest(".ex-card").querySelector(".ex-media");
+      media.innerHTML = `<video controls autoplay playsinline preload="metadata" src="/exercise/media/${encodeURIComponent(play.dataset.play)}"></video>`;
+      play.disabled = true; play.textContent = "Playing";
+    }
+  });
+
+  fetch("/api/exercise").then((r) => r.json()).then((d) => { videos = d.videos || []; render(); })
+    .catch((e) => { $("status").textContent = `Could not load the list: ${e}`; });
+})();
+</script>
+</body>
+</html>

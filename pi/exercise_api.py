@@ -1,0 +1,98 @@
+"""Exercise · Future API (docs/exercise-future/BRIEF.md A.3, A.4, C).
+
+GET  /api/exercise[?status=kept]     the rows (kept/skipped/pending/failed) + counts
+POST /api/exercise/candidates        {source, videos:[{id, title?, channel?, duration?}]} (laptop likes reader)
+POST /api/exercise/process           start one pipeline tick now (detached; the tick holds a lock)
+GET  /exercise/media/{id}            the downloaded mp4, HTTP Range supported (FileResponse)
+The page itself (/exercise) is served from calendar_api.py through render_page().
+"""
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Optional
+
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+
+import exercise_db
+import exercise_pipeline
+
+router = APIRouter()
+ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+
+
+class Candidate(BaseModel):
+    id: str
+    title: Optional[str] = None
+    channel: Optional[str] = None
+    duration: Optional[float] = None
+    position: Optional[int] = None
+
+
+class CandidateBatch(BaseModel):
+    source: str
+    videos: list[Candidate]
+
+
+@router.get("/api/exercise")
+def exercise_list(status: Optional[str] = None) -> dict:
+    if status and status not in ("pending", "kept", "skipped", "failed"):
+        raise HTTPException(400, "status must be pending, kept, skipped or failed")
+    conn = exercise_db.connect()
+    try:
+        out = exercise_db.listing(conn, status)
+    finally:
+        conn.close()
+    out["categories"] = sorted({v["category"] for v in out["videos"] if v["status"] == "kept" and v["category"]})
+    return out
+
+
+@router.post("/api/exercise/candidates")
+def exercise_candidates(batch: CandidateBatch) -> dict:
+    if batch.source not in ("telegram", "like"):
+        raise HTTPException(400, "source must be telegram or like")
+    conn = exercise_db.connect()
+    new, seen = [], []
+    try:
+        for i, v in enumerate(batch.videos):
+            if not ID_RE.match(v.id):
+                raise HTTPException(400, f"bad video id {v.id!r}")
+            r = exercise_db.add_candidate(conn, v.id, batch.source, ref=v.position if v.position is not None else i,
+                                          title=v.title, channel=v.channel, duration_s=v.duration)
+            (new if r == "new" else seen).append(v.id)
+    finally:
+        conn.close()
+    return {"new": new, "seen": seen}
+
+
+@router.post("/api/exercise/process")
+def exercise_process() -> dict:
+    # Same unit as the timer, so the tick logs to the journal with the unit's environment.
+    r = subprocess.run(["/usr/bin/systemctl", "--user", "start", "--no-block", "life-exercise-sync.service"],
+                       capture_output=True, text=True, timeout=15)
+    if r.returncode == 0:
+        return {"started": True, "via": "life-exercise-sync.service"}
+    p = subprocess.Popen([sys.executable, str(Path(exercise_pipeline.__file__).resolve())],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    return {"started": True, "via": "subprocess", "pid": p.pid, "systemctl": r.stderr.strip()[:200]}
+
+
+@router.get("/exercise/media/{vid}")
+def exercise_media(vid: str):
+    if not ID_RE.match(vid):
+        raise HTTPException(404, "no such video")
+    conn = exercise_db.connect()
+    try:
+        row = exercise_db.get(conn, vid)
+    finally:
+        conn.close()
+    if not row or not row["video_path"]:
+        raise HTTPException(404, "not downloaded")
+    path = Path(row["video_path"]).resolve()
+    if exercise_pipeline.MEDIA_DIR.resolve() not in path.parents or not path.is_file():
+        raise HTTPException(404, "file missing")
+    return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "max-age=86400"})

@@ -45,6 +45,10 @@ app = FastAPI(title="Life Dashboard Calendar API")
 import habits_api  # noqa: E402
 app.include_router(habits_api.router)   # router lifespan starts the auto-log loop
 
+# Exercise · Future (lane EXERCISE-FUTURE-1218): /api/exercise*, /exercise/media/<id>
+import exercise_api  # noqa: E402
+app.include_router(exercise_api.router)
+
 # Serve templates directory
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 STATIC_DIR = Path(__file__).parent / "static"
@@ -295,6 +299,12 @@ async def day_looking_at_nothing(days: int = Query(2, ge=1, le=14)) -> dict:
     if not (data_dir / "reports" / "looking-at-nothing").exists():
         return {"online": False, "error": f"no looking-at-nothing reports under {data_dir}", "days": []}
     return looking_at_nothing_days(data_dir, days)
+
+
+@app.get("/exercise", response_class=HTMLResponse)
+async def exercise_page():
+    """Exercise · Future: kept YouTube videos (bot links + likes), downloaded and summarised."""
+    return render_page("exercise.html")
 
 
 @app.get("/week", response_class=HTMLResponse)
