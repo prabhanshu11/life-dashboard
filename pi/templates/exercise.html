@@ -66,8 +66,14 @@
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const len = (s) => { if (!s) return ""; const m = Math.floor(s / 60), x = s % 60; return m >= 60 ? `${Math.floor(m/60)}:${String(m%60).padStart(2,"0")}:${String(x).padStart(2,"0")}` : `${m}:${String(x).padStart(2,"0")}`; };
-  const day = (t) => t ? new Date(t * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short" }) : "";
-  const SRC = { telegram: "Telegram", like: "Liked" };
+  const day = (t) => {
+    if (!t) return "";
+    const d = new Date(t * 1000);
+    const o = { day: "numeric", month: "short" };
+    if (d.getFullYear() !== new Date().getFullYear()) o.year = "numeric";
+    return d.toLocaleDateString(undefined, o);
+  };
+  const SRC = { telegram: "Telegram", like: "Liked", saved: "Saved", test: "Test" };
   let videos = [], filter = "all";
 
   function card(v) {
@@ -81,7 +87,7 @@
         <div class="ex-meta">
           ${v.category ? `<span class="ex-tag cat">${esc(v.category)}</span>` : ""}
           ${(v.sources || []).map((s) => `<span class="ex-tag">${esc(SRC[s] || s)}</span>`).join("")}
-          <span>${esc(v.channel || "")}</span><span>· ${day(v.done_at || v.first_seen)}</span>
+          <span>${esc(v.channel || "")}</span><span>· ${v.shared_at ? "shared " + day(v.shared_at) : day(v.done_at || v.first_seen)}</span>
         </div>
         ${v.summary ? `<p class="ex-summary">${esc(v.summary)}</p>` : ""}
         ${pts ? `<ol class="ex-points">${pts}</ol>` : ""}

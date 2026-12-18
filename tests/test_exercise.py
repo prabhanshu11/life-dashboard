@@ -27,6 +27,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(ep, "MOUNT", tmp_path / "not-a-mount")
     monkeypatch.setattr(ep, "MEDIA_DIR", tmp_path / "not-a-mount/media")
     monkeypatch.setattr(ep, "tg_send", lambda text: True)
+    monkeypatch.setattr(ep, "GAP_S", 0)
     return tmp_path
 
 
@@ -127,9 +128,9 @@ def test_keep_refuses_without_mount_and_retries(env, monkeypatch):
 
 def test_ledger_cap_stops_before_the_call(env, monkeypatch):
     now = time.time()
-    ep.LEDGER.write_text(json.dumps({"ts": now, "loop": "exercise-future", "usd": 5.01}) + "\n"
+    ep.LEDGER.write_text(json.dumps({"ts": now, "loop": "exercise-future", "usd": 20.01}) + "\n"
                          + json.dumps({"ts": ep.week_start(now) - 10, "loop": "x", "usd": 999}) + "\n")
-    assert ep.ledger_week(now) == pytest.approx((5.01, 5.01))
+    assert ep.ledger_week(now) == pytest.approx((20.01, 20.01))
     ok, why = ep.may_spend()
     assert not ok and "exercise-future weekly cap" in why
     monkeypatch.setattr(ep, "fetch_meta", lambda *a: pytest.fail("must not fetch at the cap"))
@@ -194,3 +195,72 @@ def test_claude_login_ended_waits_without_spending_attempts(env, monkeypatch):
     r = exercise_db.get(conn, "AAAAAAAAAAA")
     assert r["status"] == "pending" and r["attempts"] == 0 and "login ended" in r["error"]
     assert len(ep.LEDGER.read_text().splitlines()) == 1   # the one failed call is on the ledger
+
+
+def test_saved_source_order_and_no_bot_line(env, monkeypatch):
+    conn = exercise_db.connect()
+    exercise_db.add_candidate(conn, "SAVEDOLD000", "saved", ref=11, shared_at=1_600_000_000, now=10)
+    exercise_db.add_candidate(conn, "SAVEDNEW000", "saved", ref=12, shared_at=1_700_000_000, now=11)
+    exercise_db.add_candidate(conn, "LIKE0000000", "like", ref=0, now=50)
+    exercise_db.add_candidate(conn, "TGLINK00000", "telegram", ref=5, now=40)
+    # today's shares first (oldest first), then the backlog newest shared first
+    assert [r["id"] for r in exercise_db.due(conn, 10)] == ["TGLINK00000", "LIKE0000000", "SAVEDNEW000", "SAVEDOLD000"]
+    assert exercise_db.get(conn, "SAVEDNEW000")["saved_message_id"] == 12
+    sent = []
+    monkeypatch.setattr(ep, "tg_send", lambda text: sent.append(text) or True)
+    monkeypatch.setattr(ep, "CLAUDE", _fake_claude(env, '{"keep": false, "category": "comedy", "reason": "r"}'))
+    monkeypatch.setattr(ep, "fetch_meta", lambda vid, work: ({"title": "x"}, ""))
+    ep.process(conn, limit=10)
+    assert len(sent) == 1 and "skipped" in sent[0]        # only the telegram row speaks
+
+
+def test_backlog_tick_size(env, monkeypatch):
+    conn = exercise_db.connect()
+    for i in range(25):
+        exercise_db.add_candidate(conn, f"SAVED{i:06d}", "saved", ref=i, shared_at=i)
+    seen = []
+    monkeypatch.setattr(ep, "process_one", lambda c, row: seen.append(row["id"]) or "skipped")
+    monkeypatch.setattr(ep, "notify", lambda c, vid: None)
+    ep.process(conn)
+    assert len(seen) == ep.BACKLOG_PER_TICK == 15 and seen[0] == "SAVED000024"
+
+
+def test_test_rows_hidden_from_the_page_api(env):
+    from fastapi.testclient import TestClient
+    import calendar_api
+    conn = exercise_db.connect()
+    exercise_db.add_candidate(conn, "OwLD_KWG7Xw", "telegram", ref=None)
+    exercise_db.update(conn, "OwLD_KWG7Xw", status="kept")
+    ep.mark_test(conn, "OwLD_KWG7Xw")
+    r = exercise_db.get(conn, "OwLD_KWG7Xw")
+    assert json.loads(r["sources"]) == ["test"] and r["status"] == "kept"
+    c = TestClient(calendar_api.app)
+    assert c.get("/api/exercise").json()["videos"] == []
+    assert c.get("/api/exercise?include_test=1").json()["videos"][0]["id"] == "OwLD_KWG7Xw"
+    r = c.post("/api/exercise/candidates", json={"source": "saved", "videos": [
+        {"id": "N1CaLhZdgnI", "shared_at": "2024-03-01T10:00:00+00:00", "message_id": 77}]})
+    assert r.json()["new"] == ["N1CaLhZdgnI"]
+    row = exercise_db.get(conn, "N1CaLhZdgnI")
+    assert row["saved_message_id"] == 77 and row["shared_at"] == 1709287200.0
+    assert c.post("/api/exercise/candidates", json={"source": "test", "videos": [{"id": "N1CaLhZdgnI"}]}).status_code == 400
+
+
+def test_download_keeps_nothing_half_written(env, monkeypatch):
+    media = env / "media"
+    monkeypatch.setattr(ep, "MEDIA_DIR", media)
+    monkeypatch.setattr(ep.os.path, "ismount", lambda p: True)
+    (media).mkdir()
+    (media / "AAAAAAAAAAA.mp4").write_bytes(b"old 360p")
+
+    def fake_run(cmd, timeout):
+        if cmd[0].endswith("ffprobe"):
+            return type("R", (), {"stdout": "1280,720\n" if b"good" in Path(cmd[-1]).read_bytes() else "", "returncode": 0})()
+        out = Path(cmd[cmd.index("-o") + 1].replace("%(id)s.%(ext)s", "AAAAAAAAAAA.mp4"))
+        out.write_bytes(b"broken" if "--load-info-json" in cmd else b"good 720p")
+        return type("R", (), {"stdout": "", "stderr": "x", "returncode": 0})()
+    monkeypatch.setattr(ep, "_run", fake_run)
+    info = env / "i.json"
+    info.write_text("{}")
+    path, side = ep.download("AAAAAAAAAAA", info)          # first try unplayable -> dropped; second good
+    assert side == 720 and path.read_bytes() == b"good 720p"
+    assert not (media / ".partial" / "AAAAAAAAAAA").exists()

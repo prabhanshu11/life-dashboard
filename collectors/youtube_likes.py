@@ -61,8 +61,8 @@ def list_likes() -> list[dict]:
     return out
 
 
-def post(videos: list[dict]) -> str:
-    body = json.dumps({"source": "like", "videos": videos})
+def post(videos: list[dict], source: str = "like") -> str:
+    body = json.dumps({"source": source, "videos": videos})
     try:
         req = urllib.request.Request(f"{LAN_URL}/api/exercise/candidates", data=body.encode(),
                                      headers={"Content-Type": "application/json"})

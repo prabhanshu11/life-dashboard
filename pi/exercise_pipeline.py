@@ -35,7 +35,7 @@ import exercise_db  # noqa: E402
 HOME = Path.home()
 PIPELINE = "life-dashboard/pi/exercise_pipeline.py"
 LOOP = "exercise-future"
-LOOP_CAP_USD = float(os.environ.get("EXERCISE_LOOP_CAP_USD", "5"))
+LOOP_CAP_USD = float(os.environ.get("EXERCISE_LOOP_CAP_USD", "20"))   # round 2: 5 -> 20 for the Saved Messages backlog
 OVERALL_CAP_USD = 300.0
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 
@@ -47,9 +47,34 @@ MEDIA_DIR = Path(os.environ.get("EXERCISE_MEDIA_DIR", str(MOUNT / "life-dashboar
 CLAUDE = os.environ.get("EXERCISE_CLAUDE", str(HOME / ".local/bin/claude"))
 TG_CONFIG = HOME / ".config/telegram-send/config"
 PROMPT_FILE = Path(__file__).parent / "exercise_prompt.md"
-YTDLP = ["/usr/bin/uvx", "--from", "yt-dlp[default]", "yt-dlp", "--js-runtimes", "node", "--no-progress"]
-FORMAT = "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/bv*[height<=720]+ba/b[height<=720]/b"
+YTDLP_PLAIN = ["/usr/bin/uvx", "--from", "yt-dlp[default]", "yt-dlp", "--js-runtimes", "node", "--no-progress"]
+# Anonymous access (no cookies, no account): the bgutil PO-token provider in script mode, run by node.
+# Built once on the desktop: ~/.local/share/bgutil-ytdlp-pot-provider (tag 2.0.2, server: npm ci && npx tsc).
+# Measured 2026-12-18: without it YouTube's bot check left 360p and refused captions (HTTP 429).
+BGUTIL_HOME = os.environ.get("EXERCISE_BGUTIL_HOME", str(HOME / ".local/share/bgutil-ytdlp-pot-provider/server"))
+BGUTIL_VERSION = "2.0.2"
+# Measured 2026-12-18 15:1x on the desktop, 2 videos x 6 clients, 20 s apart: only web_embedded (with a
+# bgutil PO token) got past the bot check on both, with 1080p offered and captions; android_vr passed
+# with 360p only; tv_simply, mweb, web_safari were bot-checked at least once. android_vr = fallback
+# for videos whose owner turned embedding off.
+PLAYER_CLIENTS = os.environ.get("EXERCISE_PLAYER_CLIENTS", "web_embedded,android_vr")
+YTDLP = (["/usr/bin/uvx", "--from", "yt-dlp[default]", "--with", f"bgutil-ytdlp-pot-provider=={BGUTIL_VERSION}",
+          "yt-dlp", "--js-runtimes", "node", "--no-progress",
+          "--extractor-args", f"youtubepot-bgutilscript:server_home={BGUTIL_HOME}",
+          "--extractor-args", f"youtube:player_client={PLAYER_CLIENTS}"]
+         if Path(BGUTIL_HOME, "build/generate_once.js").exists() else YTDLP_PLAIN)
+# <= 720 on the SHORT side (yt-dlp's "res" is the smallest dimension, so a portrait short gets 720x1280),
+# h264 + m4a in mp4 so the wall browser and the phone play it.
+FORMAT = "bv*+ba/b"
+FORMAT_SORT = "res:720,vcodec:h264,acodec:m4a,ext:mp4:m4a"
 PER_TICK = 5
+BACKLOG_PER_TICK = 15          # while more than BACKLOG_AT rows are pending
+BACKLOG_AT = 20
+GAP_S = float(os.environ.get("EXERCISE_GAP_S", "20"))   # pause between YouTube requests (pacing)
+TRANSCRIPT_CAP = 12000         # characters of transcript sent to Sonnet (about 3k tokens)
+DESCRIPTION_CAP = 2500
+CAPTION_WAITS = 2              # attempts spent waiting for blocked captions before judging without them
+REFRESH_PER_TICK = 3           # re-fetch captions / a better file for older rows when the queue is empty
 
 YT_RE = re.compile(
     r"(?:https?://)?(?:www\.|m\.|music\.)?"
@@ -198,8 +223,10 @@ def fetch_meta(vid: str, work: Path) -> tuple[dict, str]:
     # (seen 2026-12-18); then the verdict is made from title + description and says so.
     langs = set(info.get("subtitles") or {}) | set(info.get("automatic_captions") or {})
     want = next((lang for lang in ("en", "en-orig", "en-US", "en-GB", "en-IN", "hi-orig", "hi") if lang in langs), None)
+    info["_caption_lang"] = want
     text = ""
     if want:
+        time.sleep(min(GAP_S, 10))
         r2 = _run([*YTDLP, "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", want,
                    "--sub-format", "vtt", "--ignore-no-formats-error", "-o", str(work / "%(id)s.%(ext)s"), url],
                   timeout=180)
@@ -212,41 +239,62 @@ def fetch_meta(vid: str, work: Path) -> tuple[dict, str]:
     return info, text
 
 
-def download(vid: str, info_json: Path | None = None) -> Path:
-    """<= 720p mp4 into MEDIA_DIR. With the info JSON fetched seconds earlier in this tick the
-    stream URLs are reused (--load-info-json), so YouTube sees no second extraction: its "Sign in to
-    confirm you're not a bot" answer hit the second extraction on 2 of 3 videos on 2026-12-18.
-    Then the URL with the default clients, then the mweb client."""
+def video_short_side(path: Path) -> int:
+    """Short side of the first video stream (720 for 1280x720 and for 720x1280); 0 = not a playable video."""
+    r = _run(["/usr/bin/ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+              "-of", "csv=p=0", str(path)], timeout=60)
+    try:
+        w, h = (int(x) for x in r.stdout.strip().split(",")[:2])
+        return min(w, h)
+    except ValueError:
+        return 0
+
+
+def download(vid: str, info_json: Path | None = None) -> tuple[Path, int]:
+    """Short side <= 720 mp4 into MEDIA_DIR/<id>.mp4 -> (path, short side).
+
+    Written under MEDIA_DIR/.partial/<id>/ first, checked with ffprobe, then renamed over the final
+    name: nothing half-written is ever left under the final name. The info JSON fetched seconds earlier
+    in the same tick is tried first (--load-info-json: no second extraction), then the URL, then the
+    mweb client (which still offered 360p while the default clients were bot-checked, 2026-12-18)."""
     if not os.path.ismount(MOUNT):
         raise RuntimeError(f"{MOUNT} is not a mountpoint: refusing to download (never the SSD or /mnt/external)")
-    MEDIA_DIR.mkdir(parents=True, exist_ok=True)
-    common = [*YTDLP, "-f", FORMAT, "--merge-output-format", "mp4", "--no-playlist",
-              "-o", str(MEDIA_DIR / "%(id)s.%(ext)s")]
+    part = MEDIA_DIR / ".partial" / vid
+    part.mkdir(parents=True, exist_ok=True)
+    common = [*YTDLP, "-f", FORMAT, "-S", FORMAT_SORT, "--merge-output-format", "mp4", "--no-playlist",
+              "-o", str(part / "%(id)s.%(ext)s")]
     url = f"https://www.youtube.com/watch?v={vid}"
-    # Last resort: the mweb player client still offered format 18 (360p progressive mp4) while the
-    # default clients were bot-checked down to storyboards only (measured 2026-12-18 11:3x).
     tries = ([["--load-info-json", str(info_json)]] if info_json and info_json.exists() else []) + \
         [[url], ["--extractor-args", "youtube:player_client=mweb", url]]
     errs = []
-    for t in tries:
-        r = _run([*common, *t], timeout=1800)
-        out = MEDIA_DIR / f"{vid}.mp4"
-        if out.exists():
-            return out
-        cands = [p for p in MEDIA_DIR.glob(f"{vid}.*") if p.suffix in (".mp4", ".webm", ".mkv")]
-        if cands:
-            return cands[0]
-        errs.append(f"rc {r.returncode}: {(r.stderr or r.stdout)[-300:]}")
-    raise RuntimeError("download failed: " + " | ".join(errs))
+    try:
+        for i, t in enumerate(tries):
+            if i:
+                time.sleep(GAP_S)
+            r = _run([*common, *t], timeout=1800)
+            got = [p for p in part.glob(f"{vid}.*") if p.suffix in (".mp4", ".mkv", ".webm")]
+            side = video_short_side(got[0]) if got else 0
+            if got and side:
+                final = MEDIA_DIR / f"{vid}.mp4"
+                os.replace(got[0], final)
+                return final, side
+            errs.append(f"rc {r.returncode}: {(r.stderr or r.stdout)[-300:]}")
+            for p in part.iterdir():          # a half-written or unplayable try is not kept
+                p.unlink()
+        raise RuntimeError("download failed: " + " | ".join(errs))
+    finally:
+        for p in part.iterdir():
+            p.unlink()
+        part.rmdir()
 
 
 # ---------- the one claude call ----------
 def build_prompt(info: dict, transcript: str) -> str:
-    desc = (info.get("description") or "")[:2500]
+    desc = (info.get("description") or "")[:DESCRIPTION_CAP]
     parts = [PROMPT_FILE.read_text().rstrip(), "",
              f"Title: {info.get('title')}", f"Channel: {info.get('channel') or info.get('uploader')}",
              f"Length: {info.get('duration')} s", f"Description:\n{desc}", ""]
-    parts.append(f"Transcript:\n{transcript[:14000]}" if transcript else "Transcript: none available.")
+    parts.append(f"Transcript:\n{transcript[:TRANSCRIPT_CAP]}" if transcript else "Transcript: none available.")
     return "\n".join(parts)
 
 
@@ -275,10 +323,10 @@ class ClaudeUnavailable(RuntimeError):
 
 CLAUDE_ARGS = ["-p", "--model", "sonnet", "--output-format", "json", "--no-session-persistence",
                "--tools", "", "--strict-mcp-config"]
-# Where the call may run, in order. "local" = this machine. The desktop's own claude login ended
-# (loginEnded=time_limit, seen 2026-12-18), so the laptop is the fallback until he signs in again
-# there; laptop-lan first, Tailscale `laptop` last (his channel order).
-CLAUDE_HOSTS = [h for h in os.environ.get("EXERCISE_CLAUDE_HOSTS", "local,laptop-lan,laptop").split(",") if h]
+# Where the call may run, in order. "local" = this machine (the desktop). He signed in again on the
+# desktop 2026-12-18 afternoon, so the default is local only; while its login was ended the calls went to
+# the laptop over ssh (EXERCISE_CLAUDE_HOSTS=local,laptop-lan,laptop brings that back if ever needed).
+CLAUDE_HOSTS = [h for h in os.environ.get("EXERCISE_CLAUDE_HOSTS", "local").split(",") if h]
 _dead_hosts: set[str] = set()        # hosts that failed this tick are not retried until the next tick
 _AUTH_MARKERS = ("Failed to authenticate", "auth login", "Not logged in", "Invalid API key", "setup-token")
 
@@ -371,58 +419,131 @@ def process_one(conn, row) -> str:
         return _process_one(conn, row, Path(tmp))
 
 
-def _process_one(conn, row, work: Path) -> str:
-    vid = row["id"]
-    if not row["judged"]:
-        if not [h for h in CLAUDE_HOSTS if h not in _dead_hosts]:
-            raise ClaudeUnavailable("every claude host failed earlier this tick")
-        ok, why = may_spend()
-        if not ok:
-            return "cap:" + why
-        info, transcript = fetch_meta(vid, work)
-        fields = {"title": info.get("title"), "channel": info.get("channel") or info.get("uploader"),
-                  "duration_s": exercise_db._int(info.get("duration")),
-                  "description": (info.get("description") or "")[:5000]}
-        exercise_db.update(conn, vid, **fields)
-        v = judge(build_prompt(info, transcript), vid)
-        log(f"{vid}: judged on {v['host']}")
-        exercise_db.update(conn, vid, judged=1, keep=int(v["keep"]), category=v["category"],
-                           reason=v["reason"], summary=v["summary"], key_points=json.dumps(v["key_points"]),
-                           equipment=json.dumps(v["equipment"]),
-                           judged_from="transcript" if transcript else "title+description", error=None)
-        if v["keep"] and transcript:
-            if not os.path.ismount(MOUNT):
-                raise RuntimeError(f"{MOUNT} is not a mountpoint: transcript not stored")
-            MEDIA_DIR.mkdir(parents=True, exist_ok=True)
-            (MEDIA_DIR / f"{vid}.transcript.txt").write_text(transcript + "\n")
-            exercise_db.update(conn, vid, transcript_path=str(MEDIA_DIR / f"{vid}.transcript.txt"))
-        row = exercise_db.get(conn, vid)
-        log(f"{vid}: judged keep={bool(row['keep'])} category={row['category']!r} ({row['judged_from']})")
-    if not row["keep"]:
-        exercise_db.update(conn, vid, status="skipped", done_at=time.time(), error=None)
-        return "skipped"
-    out = download(vid, work / f"{vid}.yt.json")
+def _judge_and_store(conn, vid: str, work: Path) -> dict:
+    """yt-dlp metadata + captions -> ONE Sonnet call -> verdict fields on the row (+ transcript file if kept)."""
+    if not [h for h in CLAUDE_HOSTS if h not in _dead_hosts]:
+        raise ClaudeUnavailable("every claude host failed earlier this tick")
+    info, transcript = fetch_meta(vid, work)
+    row = exercise_db.get(conn, vid)
+    if info.get("_caption_lang") and not transcript and row["attempts"] < CAPTION_WAITS:
+        # YouTube's caption endpoint answered 429 (2 of 3 on 2026-12-18 even with the PO token): wait for it
+        # (10, then 20 min) rather than judge blind and pay a second call later.
+        exercise_db.update(conn, vid, title=info.get("title"), channel=info.get("channel") or info.get("uploader"),
+                           duration_s=exercise_db._int(info.get("duration")))
+        raise RuntimeError(f"captions ({info['_caption_lang']}) offered but not delivered (429?); waiting for them")
+    exercise_db.update(conn, vid, title=info.get("title"), channel=info.get("channel") or info.get("uploader"),
+                       duration_s=exercise_db._int(info.get("duration")),
+                       description=(info.get("description") or "")[:5000])
+    v = judge(build_prompt(info, transcript), vid)
+    exercise_db.update(conn, vid, judged=1, keep=int(v["keep"]), category=v["category"],
+                       reason=v["reason"], summary=v["summary"], key_points=json.dumps(v["key_points"]),
+                       equipment=json.dumps(v["equipment"]),
+                       judged_from="transcript" if transcript else "title+description", error=None)
+    if v["keep"] and transcript:
+        if not os.path.ismount(MOUNT):
+            raise RuntimeError(f"{MOUNT} is not a mountpoint: transcript not stored")
+        MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+        (MEDIA_DIR / f"{vid}.transcript.txt").write_text(transcript + "\n")
+        exercise_db.update(conn, vid, transcript_path=str(MEDIA_DIR / f"{vid}.transcript.txt"))
+    log(f"{vid}: judged on {v['host']} keep={v['keep']} category={v['category']!r} "
+        f"({'transcript' if transcript else 'title+description'})")
+    return v
+
+
+def _store_file(conn, vid: str, work: Path) -> str:
+    row = exercise_db.get(conn, vid)
+    out, side = download(vid, work / f"{vid}.yt.json")
     meta = {"source": f"https://www.youtube.com/watch?v={vid}", "pipeline": PIPELINE,
             "created": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
             "url": f"https://www.youtube.com/watch?v={vid}", "id": vid, "title": row["title"],
             "channel": row["channel"], "sources": json.loads(row["sources"]), "category": row["category"],
-            "video_file": out.name}
+            "video_file": out.name, "short_side": side}
     (MEDIA_DIR / f"{vid}.info.json").write_text(json.dumps(meta, indent=1, ensure_ascii=False) + "\n")
-    exercise_db.update(conn, vid, status="kept", video_path=str(out), video_bytes=out.stat().st_size,
-                       done_at=time.time(), error=None)
-    log(f"{vid}: kept, {out} ({out.stat().st_size / 1e6:.1f} MB)")
+    exercise_db.update(conn, vid, video_path=str(out), video_bytes=out.stat().st_size, video_height=side)
+    log(f"{vid}: file {out} ({out.stat().st_size / 1e6:.1f} MB, {side}p)")
+    return str(out)
+
+
+def _process_one(conn, row, work: Path) -> str:
+    vid = row["id"]
+    if not row["judged"]:
+        ok, why = may_spend()
+        if not ok:
+            return "cap:" + why
+        _judge_and_store(conn, vid, work)
+        row = exercise_db.get(conn, vid)
+        time.sleep(GAP_S)
+    if not row["keep"]:
+        exercise_db.update(conn, vid, status="skipped", done_at=time.time(), error=None)
+        return "skipped"
+    _store_file(conn, vid, work)
+    exercise_db.update(conn, vid, status="kept", done_at=time.time(), error=None)
     return "kept"
 
 
-def process(conn, limit: int = PER_TICK) -> dict:
+def refresh_candidates(conn, limit: int):
+    """Done rows judged without a transcript, or kept with a file under 720p, not refreshed yet."""
+    return conn.execute(
+        "SELECT * FROM videos WHERE status IN ('kept','skipped') AND refreshed_at IS NULL AND ("
+        " judged_from='title+description' OR (status='kept' AND COALESCE(video_height,0) < 720))"
+        f" ORDER BY {exercise_db.DUE_ORDER} LIMIT ?", (limit,)).fetchall()
+
+
+def refresh_one(conn, row) -> str:
+    """Re-fetch captions; with a transcript now, re-judge (one Sonnet call). Kept -> a better file if offered.
+    The old file is replaced only by a verified new one (download() renames a checked file)."""
+    vid = row["id"]
+    ok, why = may_spend()
+    if not ok:
+        return "cap:" + why
+    with tempfile.TemporaryDirectory(prefix=f"exf-r-{vid}-") as tmp:
+        work = Path(tmp)
+        info, transcript = fetch_meta(vid, work)
+        note = []
+        if row["judged_from"] != "transcript" and transcript:
+            time.sleep(GAP_S)
+            v = judge(build_prompt(info, transcript), vid)
+            exercise_db.update(conn, vid, keep=int(v["keep"]), category=v["category"], reason=v["reason"],
+                               summary=v["summary"], key_points=json.dumps(v["key_points"]),
+                               equipment=json.dumps(v["equipment"]), judged_from="transcript")
+            if v["keep"]:
+                (MEDIA_DIR / f"{vid}.transcript.txt").write_text(transcript + "\n")
+                exercise_db.update(conn, vid, transcript_path=str(MEDIA_DIR / f"{vid}.transcript.txt"))
+            note.append(f"re-judged keep={v['keep']} {v['category']!r}")
+        row = exercise_db.get(conn, vid)
+        offered = max((min(f.get("width") or 0, f.get("height") or 0) for f in info.get("formats") or []
+                       if f.get("vcodec") not in (None, "none")), default=0)
+        if row["keep"] and offered > (row["video_height"] or 0):
+            time.sleep(GAP_S)
+            _store_file(conn, vid, work)
+            note.append(f"file {row['video_height']}p -> {exercise_db.get(conn, vid)['video_height']}p")
+            if row["status"] != "kept":
+                exercise_db.update(conn, vid, status="kept", done_at=time.time())
+        elif not row["keep"] and row["status"] == "kept":
+            exercise_db.update(conn, vid, status="skipped")      # the file stays on disk; nothing deleted
+            note.append("now skipped (file kept on disk)")
+        if (info.get("_caption_lang") and not transcript) or not offered:
+            raise RuntimeError("refresh: captions offered but not delivered, or no formats (bot check?); "
+                               "tried again on a later tick")
+        exercise_db.update(conn, vid, refreshed_at=time.time())
+    log(f"{vid}: refreshed: {', '.join(note) or 'nothing better offered'}")
+    return "refreshed"
+
+
+def process(conn, limit: int | None = None, refresh: int = REFRESH_PER_TICK) -> dict:
     res = {}
     _dead_hosts.clear()
-    for row in exercise_db.due(conn, limit):
+    if limit is None:
+        limit = BACKLOG_PER_TICK if exercise_db.pending_count(conn) > BACKLOG_AT else PER_TICK
+    rows = exercise_db.due(conn, limit)
+    for i, row in enumerate(rows):
+        if i:
+            time.sleep(GAP_S)
         try:
             r = process_one(conn, row)
         except ClaudeUnavailable as e:
             exercise_db.update(conn, row["id"], error=f"claude unavailable: {e}"[:1000], next_try=time.time() + 1800)
-            log(f"{row['id']}: claude unavailable ({e}); retry in 30 min, attempt not counted; stopping this tick")
+            log(f"{row['id']}: claude unavailable ({e}); retry in 30 min, attempt not counted")
             res[row["id"]] = "waiting-claude"
             continue
         except Exception as e:  # noqa: BLE001 - one bad video must not stop the tick
@@ -431,18 +552,41 @@ def process(conn, limit: int = PER_TICK) -> dict:
         if r.startswith("cap:"):
             log(f"spend cap: {r[4:]}; starting nothing more this tick")
             res[row["id"]] = r
-            break
+            return res
         res[row["id"]] = r
         notify(conn, row["id"])
+    if not rows and refresh:
+        for row in refresh_candidates(conn, refresh):
+            try:
+                r = refresh_one(conn, row)
+            except Exception as e:  # noqa: BLE001 - try again on a later tick
+                log(f"{row['id']}: refresh failed: {type(e).__name__}: {e}"[:400])
+                r = "refresh-error"
+            res[row["id"]] = r
+            if r.startswith("cap:"):
+                break
+            time.sleep(GAP_S)
     return res
+
+
+def mark_test(conn, vid: str) -> None:
+    """A lane's test row: source becomes "test" (hidden from the page by default). Nothing deleted."""
+    row = exercise_db.get(conn, vid)
+    if not row:
+        raise SystemExit(f"{vid}: no such row")
+    exercise_db.update(conn, vid, sources=json.dumps(["test"]), first_source="test")
+    log(f"{vid}: marked as a test row (was {row['sources']})")
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--fake", action="append", default=[], help="add a telegram-source candidate by URL (test path)")
+    ap.add_argument("--fake", action="append", default=[], help="add a test-source candidate by URL (test path)")
     ap.add_argument("--inbox", help="inbox path (default $EXERCISE_TG_INBOX or the star-trek-camera one)")
     ap.add_argument("--no-collect", action="store_true")
     ap.add_argument("--no-process", action="store_true")
+    ap.add_argument("--refresh", type=int, default=REFRESH_PER_TICK,
+                    help="max older rows to re-fetch (captions / better file) when nothing is pending")
+    ap.add_argument("--mark-test", action="append", default=[], metavar="ID", help="mark a row as a test row")
     a = ap.parse_args(argv)
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     lock = open(STATE_DIR / "exercise-sync.lock", "w")
@@ -452,13 +596,15 @@ def main(argv=None) -> int:
         log("another tick is running; exiting")
         return 0
     conn = exercise_db.connect()
+    for vid in a.mark_test:
+        mark_test(conn, vid)
     for url in a.fake:
         for vid in extract_ids(url):
-            log(f"--fake {vid}: {exercise_db.add_candidate(conn, vid, 'telegram', ref=None)}")
+            log(f"--fake {vid}: {exercise_db.add_candidate(conn, vid, 'test', ref=None)}")
     if not a.no_collect:
         collect_inbox(conn, Path(a.inbox) if a.inbox else None)
     if not a.no_process:
-        res = process(conn)
+        res = process(conn, refresh=a.refresh)
         log(f"tick: {json.dumps(res)}; {may_spend()[1]}")
     return 0
 

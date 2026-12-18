@@ -1,0 +1,42 @@
+# Exercise · Future API (life-dashboard, desktop :8090)
+
+Field names and meaning only. Stable for the page; a design lane may reshape the page, not these fields.
+
+## GET /api/exercise
+
+Query: `status` = `pending` | `kept` | `skipped` | `failed` (optional; all when absent);
+`include_test=1` also returns rows whose only source is `test` (hidden by default).
+
+Answer: `{"videos": [...], "counts": {status: n}, "categories": [category of kept rows, sorted]}`.
+`videos` is ordered by `done_at` (else `first_seen`), newest first. Each video:
+
+| field | meaning |
+|---|---|
+| `id` | YouTube video id (11 characters) |
+| `url` | `https://www.youtube.com/watch?v=<id>` |
+| `sources` | list, in order of first sighting: `telegram` (sent to the bot), `like` (YouTube like), `saved` (from his Telegram Saved Messages backlog), `test` (a lane's test row) |
+| `first_source`, `first_seen` | the first source and when the pipeline first saw the id (epoch seconds) |
+| `shared_at` | when he shared it (Saved Messages), epoch seconds, else null |
+| `tg_message_id`, `like_position`, `saved_message_id` | where it came from in each source (bot message id, position in the likes list, Saved Messages message id) |
+| `title`, `channel`, `duration_s` | from YouTube |
+| `status` | `pending` (not judged/downloaded yet), `kept`, `skipped`, `failed` (gave up after 5 attempts) |
+| `judged`, `keep` | 1 once the Sonnet verdict is stored; the verdict (1 keep, 0 skip) |
+| `category` | short lowercase label (for skips: what it is) |
+| `reason` | one sentence: why kept or skipped |
+| `summary` | at most ~80 words: what the video says to do |
+| `key_points` | list (≤ 6): the moves or steps, with sets/reps/cues when stated |
+| `equipment` | list of what is needed |
+| `judged_from` | `transcript` or `title+description` (no captions came) |
+| `has_video` | true when a file is on the Pi drive: play it at `GET /exercise/media/<id>` (HTTP Range supported) |
+| `video_bytes`, `video_height` | file size; short side of the file in pixels (720 for 1280x720 or 720x1280) |
+| `error`, `attempts`, `next_try` | last error, failed attempts so far, earliest next try (epoch) |
+| `notified` | 1 when the one bot line was sent (only `telegram` rows get one) |
+| `refreshed_at` | when captions / a better file were last re-fetched for an older row |
+| `created_at`, `updated_at`, `done_at` | row times (epoch seconds) |
+
+Thumbnails: `https://i.ytimg.com/vi/<id>/hqdefault.jpg` (not stored by us).
+
+## Other endpoints
+- `POST /api/exercise/candidates` `{source: like|telegram|saved, videos: [{id, title?, channel?, duration?, position?, shared_at? (epoch or ISO 8601), message_id?}]}` → `{"new": [ids], "seen": [ids]}`. Idempotent; a second source only adds itself to `sources`.
+- `POST /api/exercise/process` → starts one pipeline tick (`life-exercise-sync.service`).
+- `GET /exercise/media/<id>` → the mp4, Range supported.

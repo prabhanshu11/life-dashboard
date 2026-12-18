@@ -2,7 +2,8 @@
 # bot inbox -> YouTube ids; pending rows -> yt-dlp + ONE Sonnet claude -p call each
 # -> kept ones downloaded to /mnt/pi-hdd/life-dashboard/exercise-future/.
 # Fired by life-exercise-sync.timer every 10 min and by POST /api/exercise/process.
-# Spend: ~/.local/share/agent-loops/spend.jsonl, loop "exercise-future", cap USD 5/week.
+# Spend: ~/.local/share/agent-loops/spend.jsonl, loop "exercise-future", cap USD 20/week.
+# Backlog: up to 15 videos per tick while > 20 are pending, 20 s between YouTube requests.
 # Installed by deploy/desktop/deploy.sh. Logs: journalctl --user -u life-exercise-sync
 [Unit]
 Description=Life Dashboard Exercise · Future pipeline (bot links + likes -> judged, downloaded)
@@ -16,4 +17,4 @@ Environment=PYTHONUNBUFFERED=1
 Environment=PATH=/home/prabhanshu/.local/bin:/usr/local/bin:/usr/bin
 ExecStart=/home/prabhanshu/Programs/life-dashboard/.venv/bin/python /home/prabhanshu/Programs/life-dashboard/pi/exercise_pipeline.py
 Nice=10
-TimeoutStartSec=50min
+TimeoutStartSec=90min

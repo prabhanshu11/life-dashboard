@@ -34,6 +34,18 @@ git -C "$REPO_DIR" pull --ff-only origin "$DEFAULT_BRANCH"
 echo "==> uv sync (project .venv for the finance poller)"
 (cd "$REPO_DIR" && uv sync --frozen --no-dev --quiet)
 
+# (c2) Exercise · Future: the bgutil PO-token provider (script mode, run by node) that lets yt-dlp past
+# YouTube's bot check without his account. Built once, outside the repo; no sudo.
+BGUTIL_DIR="$HOME/.local/share/bgutil-ytdlp-pot-provider"
+BGUTIL_TAG=2.0.2   # keep equal to BGUTIL_VERSION in pi/exercise_pipeline.py
+if [ ! -f "$BGUTIL_DIR/server/build/generate_once.js" ]; then
+    echo "==> Building bgutil-ytdlp-pot-provider $BGUTIL_TAG in $BGUTIL_DIR"
+    [ -d "$BGUTIL_DIR/.git" ] || git clone --quiet --single-branch --branch "$BGUTIL_TAG" \
+        https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git "$BGUTIL_DIR"
+    (cd "$BGUTIL_DIR/server" && npm ci --no-audit --no-fund --silent && npx tsc) || \
+        echo "WARN: bgutil build failed; the pipeline falls back to plain yt-dlp (bot-checked)" >&2
+fi
+
 # (d) install / (re)start the user units
 echo "==> Installing $UNIT_NAME + life-finance-sync.{service,timer} into $UNIT_DIR"
 mkdir -p "$UNIT_DIR"

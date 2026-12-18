@@ -1,18 +1,20 @@
 """Exercise · Future API (docs/exercise-future/BRIEF.md A.3, A.4, C).
 
-GET  /api/exercise[?status=kept]     the rows (kept/skipped/pending/failed) + counts
-POST /api/exercise/candidates        {source, videos:[{id, title?, channel?, duration?}]} (laptop likes reader)
+GET  /api/exercise[?status=kept][&include_test=1]   the rows + counts (fields: docs/exercise-future/API.md)
+POST /api/exercise/candidates        {source: like|telegram|saved, videos:[{id, title?, channel?, duration?,
+                                      position?, shared_at?, message_id?}]} (likes reader, Saved Messages ingest)
 POST /api/exercise/process           start one pipeline tick now (detached; the tick holds a lock)
 GET  /exercise/media/{id}            the downloaded mp4, HTTP Range supported (FileResponse)
 The page itself (/exercise) is served from calendar_api.py through render_page().
 """
 from __future__ import annotations
 
+import datetime as dt
 import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
@@ -31,6 +33,22 @@ class Candidate(BaseModel):
     channel: Optional[str] = None
     duration: Optional[float] = None
     position: Optional[int] = None
+    shared_at: Optional[Union[float, str]] = None   # epoch seconds or ISO 8601
+    message_id: Optional[int] = None
+
+
+def _epoch(v) -> Optional[float]:
+    if v in (None, ""):
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        pass
+    try:
+        t = dt.datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(400, f"bad shared_at {v!r}")
+    return (t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)).timestamp()
 
 
 class CandidateBatch(BaseModel):
@@ -39,12 +57,12 @@ class CandidateBatch(BaseModel):
 
 
 @router.get("/api/exercise")
-def exercise_list(status: Optional[str] = None) -> dict:
+def exercise_list(status: Optional[str] = None, include_test: bool = False) -> dict:
     if status and status not in ("pending", "kept", "skipped", "failed"):
         raise HTTPException(400, "status must be pending, kept, skipped or failed")
     conn = exercise_db.connect()
     try:
-        out = exercise_db.listing(conn, status)
+        out = exercise_db.listing(conn, status, include_test=include_test)
     finally:
         conn.close()
     out["categories"] = sorted({v["category"] for v in out["videos"] if v["status"] == "kept" and v["category"]})
@@ -53,16 +71,20 @@ def exercise_list(status: Optional[str] = None) -> dict:
 
 @router.post("/api/exercise/candidates")
 def exercise_candidates(batch: CandidateBatch) -> dict:
-    if batch.source not in ("telegram", "like"):
-        raise HTTPException(400, "source must be telegram or like")
+    if batch.source not in ("telegram", "like", "saved"):
+        raise HTTPException(400, "source must be telegram, like or saved")
     conn = exercise_db.connect()
     new, seen = [], []
     try:
         for i, v in enumerate(batch.videos):
             if not ID_RE.match(v.id):
                 raise HTTPException(400, f"bad video id {v.id!r}")
-            r = exercise_db.add_candidate(conn, v.id, batch.source, ref=v.position if v.position is not None else i,
-                                          title=v.title, channel=v.channel, duration_s=v.duration)
+            if batch.source == "like":
+                ref = v.position if v.position is not None else i
+            else:
+                ref = v.message_id
+            r = exercise_db.add_candidate(conn, v.id, batch.source, ref=ref, title=v.title, channel=v.channel,
+                                          duration_s=v.duration, shared_at=_epoch(v.shared_at))
             (new if r == "new" else seen).append(v.id)
     finally:
         conn.close()
