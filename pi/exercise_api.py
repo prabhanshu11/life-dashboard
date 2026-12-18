@@ -84,8 +84,9 @@ def exercise_candidates(batch: CandidateBatch) -> dict:
             else:
                 ref = v.message_id
             r = exercise_db.add_candidate(conn, v.id, batch.source, ref=ref, title=v.title, channel=v.channel,
-                                          duration_s=v.duration, shared_at=_epoch(v.shared_at))
+                                          duration_s=v.duration, shared_at=_epoch(v.shared_at), commit=False)
             (new if r == "new" else seen).append(v.id)
+        conn.commit()                       # one transaction per batch (250 single commits timed out)
     finally:
         conn.close()
     return {"new": new, "seen": seen}

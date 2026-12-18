@@ -78,7 +78,8 @@ REF_COLUMN = {"telegram": "tg_message_id", "like": "like_position", "saved": "sa
 
 
 def add_candidate(conn, vid: str, source: str, *, ref: int | None = None, title=None,
-                  channel=None, duration_s=None, shared_at: float | None = None, now: float | None = None) -> str:
+                  channel=None, duration_s=None, shared_at: float | None = None, now: float | None = None,
+                  commit: bool = True) -> str:
     """Insert a pending row, or add the source to an existing one. Returns 'new' | 'seen'."""
     if source not in SOURCES:
         raise ValueError(f"bad source {source!r}")
@@ -96,7 +97,8 @@ def add_candidate(conn, vid: str, source: str, *, ref: int | None = None, title=
             cols[refcol] = ref
         conn.execute(f"INSERT INTO videos ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
                      tuple(cols.values()))
-        conn.commit()
+        if commit:
+            conn.commit()
         return "new"
     sources = json.loads(row["sources"] or "[]")
     changed = {}
@@ -112,7 +114,8 @@ def add_candidate(conn, vid: str, source: str, *, ref: int | None = None, title=
         changed["updated_at"] = now
         conn.execute(f"UPDATE videos SET {', '.join(k + '=?' for k in changed)} WHERE id=?",
                      (*changed.values(), vid))
-        conn.commit()
+        if commit:
+            conn.commit()
     return "seen"
 
 

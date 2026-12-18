@@ -71,7 +71,7 @@ def post(videos: list[dict], source: str = "like") -> str:
     try:
         req = urllib.request.Request(f"{LAN_URL}/api/exercise/candidates", data=body.encode(),
                                      headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=60) as resp:
             if 200 <= resp.status < 300:
                 return f"LAN {resp.status}: {resp.read().decode()}"
     except (urllib.error.URLError, OSError) as e:
