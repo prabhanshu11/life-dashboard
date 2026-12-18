@@ -172,3 +172,25 @@ def test_page_api_and_range(env, monkeypatch):
                                                                               {"id": "N1CaLhZdgnI"}]})
     assert r.json() == {"new": ["xu0ngRdXbzk"], "seen": ["N1CaLhZdgnI"]}
     assert c.post("/api/exercise/candidates", json={"source": "like", "videos": [{"id": "bad"}]}).status_code == 400
+
+
+def test_claude_login_ended_waits_without_spending_attempts(env, monkeypatch):
+    monkeypatch.setattr(ep, "CLAUDE", _fake_claude(env, "Failed to authenticate: this login reached its time limit"))
+    monkeypatch.setattr(ep, "CLAUDE_HOSTS", ["local"])
+    calls = []
+    monkeypatch.setattr(ep, "fetch_meta", lambda vid, work: calls.append(vid) or ({"title": "T"}, ""))
+    real = ep.subprocess.run
+
+    def fake_run(cmd, **kw):                      # mark the reply as an error, like the real CLI does
+        r = real(cmd, **kw)
+        r.stdout = r.stdout.replace('"is_error": false', '"is_error": true')
+        return r
+    monkeypatch.setattr(ep.subprocess, "run", fake_run)
+    conn = exercise_db.connect()
+    exercise_db.add_candidate(conn, "AAAAAAAAAAA", "like", ref=0, now=1)
+    exercise_db.add_candidate(conn, "BBBBBBBBBBB", "like", ref=1, now=2)
+    assert ep.process(conn) == {"AAAAAAAAAAA": "waiting-claude", "BBBBBBBBBBB": "waiting-claude"}
+    assert calls == ["AAAAAAAAAAA"]               # no metadata fetch once every host is down
+    r = exercise_db.get(conn, "AAAAAAAAAAA")
+    assert r["status"] == "pending" and r["attempts"] == 0 and "login ended" in r["error"]
+    assert len(ep.LEDGER.read_text().splitlines()) == 1   # the one failed call is on the ledger

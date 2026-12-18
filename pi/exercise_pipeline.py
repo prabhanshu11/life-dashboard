@@ -188,19 +188,26 @@ def vtt_to_text(vtt: str) -> str:
 def fetch_meta(vid: str, work: Path) -> tuple[dict, str]:
     """yt-dlp info + English/Hindi captions (manual or auto) into work/. Returns (info, transcript)."""
     url = f"https://www.youtube.com/watch?v={vid}"
-    r = _run([*YTDLP, "--skip-download", "--write-info-json", "--write-subs", "--write-auto-subs",
-              "--sub-langs", "en,en-orig,en-US,en-GB,en-IN,hi,hi-orig", "--sub-format", "vtt",
-              "--ignore-no-formats-error", "-o", str(work / "%(id)s.%(ext)s"), url], timeout=240)
-    info_p = work / f"{vid}.info.json"
-    if not info_p.exists():
+    r = _run([*YTDLP, "-J", "--skip-download", "--ignore-no-formats-error", url], timeout=240)
+    try:
+        info = json.loads(r.stdout)
+    except ValueError:
         raise RuntimeError(f"yt-dlp metadata failed (rc {r.returncode}): {(r.stderr or r.stdout)[-400:]}")
-    info = json.loads(info_p.read_text())
-    subs = sorted(work.glob(f"{vid}*.vtt"), key=lambda p: (not re.search(r"\.en", p.name), p.name))
+    # Captions are a second, optional call: YouTube answers caption requests with 429 often
+    # (seen 2026-12-18); then the verdict is made from title + description and says so.
+    langs = set(info.get("subtitles") or {}) | set(info.get("automatic_captions") or {})
+    want = next((lang for lang in ("en", "en-orig", "en-US", "en-GB", "en-IN", "hi-orig", "hi") if lang in langs), None)
     text = ""
-    for p in subs:
-        text = vtt_to_text(p.read_text(errors="replace"))
-        if len(text) > 40:
-            break
+    if want:
+        r2 = _run([*YTDLP, "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", want,
+                   "--sub-format", "vtt", "--ignore-no-formats-error", "-o", str(work / "%(id)s.%(ext)s"), url],
+                  timeout=180)
+        for p in sorted(work.glob(f"{vid}*.vtt")):
+            text = vtt_to_text(p.read_text(errors="replace"))
+            if len(text) > 40:
+                break
+        if not text:
+            log(f"{vid}: no captions ({want}): {(r2.stderr or '').strip().splitlines()[-1:] }")
     return info, text
 
 
@@ -248,25 +255,61 @@ def parse_verdict(text: str) -> dict:
             "equipment": [str(x) for x in (eq if isinstance(eq, list) else [eq])][:8]}
 
 
+class ClaudeUnavailable(RuntimeError):
+    """No host could run claude (login ended, host unreachable): retry later, attempts not spent."""
+
+
+CLAUDE_ARGS = ["-p", "--model", "sonnet", "--output-format", "json", "--no-session-persistence",
+               "--tools", "", "--strict-mcp-config"]
+# Where the call may run, in order. "local" = this machine. The desktop's own claude login ended
+# (loginEnded=time_limit, seen 2026-12-18), so the laptop is the fallback until he signs in again
+# there; laptop-lan first, Tailscale `laptop` last (his channel order).
+CLAUDE_HOSTS = [h for h in os.environ.get("EXERCISE_CLAUDE_HOSTS", "local,laptop-lan,laptop").split(",") if h]
+_dead_hosts: set[str] = set()        # hosts that failed this tick are not retried until the next tick
+_AUTH_MARKERS = ("Failed to authenticate", "auth login", "Not logged in", "Invalid API key", "setup-token")
+
+
+def _claude_cmd(host: str) -> list[str]:
+    if host == "local":
+        return [CLAUDE, *CLAUDE_ARGS]
+    remote = "cd /tmp && ~/.local/bin/claude " + " ".join("''" if a == "" else a for a in CLAUDE_ARGS)
+    return ["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", host, remote]
+
+
 def judge(prompt: str, vid: str) -> dict:
-    """ONE stateless Sonnet call. Ledger line written whatever happens."""
-    usd, ok = 0.0, False
-    try:
-        r = subprocess.run([CLAUDE, "-p", "--model", "sonnet", "--output-format", "json",
-                            "--no-session-persistence", "--tools", "", "--strict-mcp-config"],
-                           input=prompt, capture_output=True, text=True, timeout=300, cwd=tempfile.gettempdir())
+    """ONE stateless Sonnet call per video (on the first host that can run it). A ledger line per call."""
+    problems = []
+    for host in [h for h in CLAUDE_HOSTS if h not in _dead_hosts]:
+        usd, ok, called = 0.0, False, True
         try:
-            out = json.loads(r.stdout)
-        except ValueError:
-            raise RuntimeError(f"claude rc {r.returncode}: {(r.stderr or r.stdout)[-300:]}")
-        usd = float(out.get("total_cost_usd") or 0)
-        if out.get("is_error"):
-            raise RuntimeError(f"claude error: {str(out.get('result'))[:300]}")
-        v = parse_verdict(out.get("result") or "")
-        ok = True
-        return v
-    finally:
-        ledger_add(usd, "sonnet", ok, f"judge {vid}")
+            r = subprocess.run(_claude_cmd(host), input=prompt, capture_output=True, text=True, timeout=300,
+                               cwd=tempfile.gettempdir())
+            try:
+                out = json.loads(r.stdout)
+            except ValueError:
+                msg = (r.stderr or r.stdout).strip()[-300:]
+                if host != "local" and r.returncode == 255:      # ssh could not reach the host: no call made
+                    called = False
+                    _dead_hosts.add(host)
+                    problems.append(f"{host}: unreachable")
+                    continue
+                raise RuntimeError(f"claude on {host} rc {r.returncode}: {msg}")
+            usd = float(out.get("total_cost_usd") or 0)
+            if out.get("is_error"):
+                res = str(out.get("result"))
+                if any(m in res for m in _AUTH_MARKERS):
+                    _dead_hosts.add(host)
+                    problems.append(f"{host}: login ended")
+                    continue
+                raise RuntimeError(f"claude error on {host}: {res[:300]}")
+            v = parse_verdict(out.get("result") or "")
+            ok = True
+            v["host"] = host
+            return v
+        finally:
+            if called:                                            # failed calls count too
+                ledger_add(usd, "sonnet", ok, f"judge {vid} on {host}")
+    raise ClaudeUnavailable("; ".join(problems) or "no claude host left this tick")
 
 
 # ---------- telegram (one line per telegram-sourced video) ----------
@@ -312,6 +355,8 @@ def _fail(conn, row, err: str) -> None:
 def process_one(conn, row) -> str:
     vid = row["id"]
     if not row["judged"]:
+        if not [h for h in CLAUDE_HOSTS if h not in _dead_hosts]:
+            raise ClaudeUnavailable("every claude host failed earlier this tick")
         ok, why = may_spend()
         if not ok:
             return "cap:" + why
@@ -322,6 +367,7 @@ def process_one(conn, row) -> str:
                       "description": (info.get("description") or "")[:5000]}
             exercise_db.update(conn, vid, **fields)
             v = judge(build_prompt(info, transcript), vid)
+            log(f"{vid}: judged on {v['host']}")
             exercise_db.update(conn, vid, judged=1, keep=int(v["keep"]), category=v["category"],
                                reason=v["reason"], summary=v["summary"], key_points=json.dumps(v["key_points"]),
                                equipment=json.dumps(v["equipment"]),
@@ -352,9 +398,15 @@ def process_one(conn, row) -> str:
 
 def process(conn, limit: int = PER_TICK) -> dict:
     res = {}
+    _dead_hosts.clear()
     for row in exercise_db.due(conn, limit):
         try:
             r = process_one(conn, row)
+        except ClaudeUnavailable as e:
+            exercise_db.update(conn, row["id"], error=f"claude unavailable: {e}"[:1000], next_try=time.time() + 1800)
+            log(f"{row['id']}: claude unavailable ({e}); retry in 30 min, attempt not counted; stopping this tick")
+            res[row["id"]] = "waiting-claude"
+            continue
         except Exception as e:  # noqa: BLE001 - one bad video must not stop the tick
             _fail(conn, row, f"{type(e).__name__}: {e}")
             r = "error"
