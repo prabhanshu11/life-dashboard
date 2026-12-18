@@ -103,6 +103,9 @@ def test_parse_tags_variants(env):
                          '"ask": "q-1", "other": ["x"]}\n```', v) == \
         {"for": ["topic-a", "topic-b"], "plan": [], "ask": ["q-1"]}
     assert ep.parse_tags("{}", v) == {"for": [], "plan": [], "ask": []}
+    # a sentence or a second object after the first one is ignored (seen live: "Extra data")
+    assert ep.parse_tags('{"for": ["topic-a"]}\n\nNote: {"x": 1} and more words', v) == \
+        {"for": ["topic-a"], "plan": [], "ask": []}
     with pytest.raises(ValueError):
         ep.parse_tags("nothing fits", v)
 
@@ -262,3 +265,12 @@ def test_listing_rows_carry_tags(env):
     vids = {v["id"]: v for v in TestClient(calendar_api.app).get("/api/exercise").json()["videos"]}
     assert vids["AAAAAAAAAAA"]["tags"] == {"for": ["topic-a"]} and vids["AAAAAAAAAAA"]["tags_version"] == "v1"
     assert vids["BBBBBBBBBBB"]["tags"] is None
+
+
+def test_page_is_data_driven_and_keeps_the_flat_list(env):
+    """The template holds no vocabulary of its own: lenses come from /api/exercise/shape; the flat list stays."""
+    html = (PI / "templates" / "exercise.html").read_text()
+    for needle in ('id="lens"', 'id="flat"', 'id="list"', 'id="skipped-fold"', "/api/exercise/shape", "/api/exercise/state"):
+        assert needle in html
+    for slug in ("topic-a", "plan-x", "q-1"):
+        assert slug not in html

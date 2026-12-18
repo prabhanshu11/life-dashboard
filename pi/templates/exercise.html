@@ -4,16 +4,137 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Exercise · Future · Life OS</title>
-<meta name="description" content="Life-improvement YouTube videos from the bot and from likes: downloaded, summarised, to do later.">
+<meta name="description" content="Life-improvement YouTube videos from the bot and from likes: downloaded, summarised, grouped by what they are for.">
 <!--shell:head-->
 <style>
+/* Exercise · Future. Two kinds of view:
+   - shaped lenses (data-driven: every lens, heading, quote and tag label comes from GET /api/exercise/shape,
+     i.e. from the run-time vocabulary file; nothing about the owner is written in this template);
+   - "All": the flat list of cards, newest first (the first version of this page).
+   Rules, type and colour only from the shell tokens. Every action is a tap target of at least 44 px. */
+.ex-status { font-size: var(--text-sm); color: var(--ink-3); margin: 0 0 var(--space-4); font-variant-numeric: tabular-nums; }
 .ex-lede { max-width: 65ch; color: var(--ink-2); margin: 0 0 var(--space-5); }
-.ex-filters { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: 0 0 var(--space-5); }
-.ex-chip {
-  min-height: 40px; padding: 8px 14px; border: 1px solid var(--rule); border-radius: 999px;
-  background: transparent; color: var(--ink-2); font: inherit; font-size: var(--text-sm); cursor: pointer;
-}
+
+/* lens bar: plain words on a rule, the current one underlined in ink */
+.ex-lens { position: sticky; top: 0; z-index: 5; display: flex; gap: var(--space-5); align-items: stretch;
+           margin: 0 0 var(--space-3); background: var(--paper); border-bottom: 1px solid var(--rule);
+           overflow-x: auto; scrollbar-width: none; }
+.ex-lens::-webkit-scrollbar { display: none; }
+.ex-lens button { flex: none; min-height: 48px; padding: 0 2px; border: 0; border-bottom: 2px solid transparent; margin-bottom: -1px;
+                  background: none; color: var(--ink-3); font: inherit; font-size: var(--text-lg); cursor: pointer; white-space: nowrap; }
+.ex-lens button[aria-selected="true"] { color: var(--ink); font-weight: 600; border-bottom-color: var(--ink); }
+
+.ex-derived { font-size: var(--text-sm); color: var(--ink-3); max-width: 78ch; margin: 0 0 var(--space-2); }
+.shell-doc p.ex-derived { color: var(--ink-3); }
+.ex-derived.ex-foot { margin: var(--space-7) 0 0; padding-top: var(--space-3); border-top: 1px solid var(--rule); }
+
+/* narrow: folded by default */
+.ex-narrow { margin: 0 0 var(--space-5); }
+.ex-narrow summary { display: inline-flex; align-items: center; gap: var(--space-2); min-height: 44px; cursor: pointer;
+                     color: var(--ink-2); font-size: var(--text-sm); list-style: none; }
+.ex-narrow summary::-webkit-details-marker { display: none; }
+.ex-narrow summary b { font-weight: 600; color: var(--ink); }
+.ex-narrow summary::after { content: "+"; font-family: var(--font-mono); color: var(--ink-3); }
+.ex-narrow[open] summary::after { content: "–"; }
+.ex-narrow-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin: 0 0 var(--space-2); }
+.ex-narrow-row > span { flex: none; width: 5.5em; font-size: var(--text-sm); color: var(--ink-3); }
+.ex-chip { min-height: 44px; padding: 8px 14px; border: 1px solid var(--rule); border-radius: 999px;
+           background: transparent; color: var(--ink-2); font: inherit; font-size: var(--text-sm); cursor: pointer; }
 .ex-chip[aria-pressed="true"] { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+.ex-chip i { font-style: normal; color: var(--ink-3); margin-left: 4px; font-variant-numeric: tabular-nums; }
+.ex-chip[aria-pressed="true"] i { color: inherit; opacity: .7; }
+
+/* shaped view: an index beside the sections on wide screens */
+.ex-shape { display: grid; grid-template-columns: minmax(0, 1fr); }
+.ex-index { display: none; }
+@media (min-width: 1000px) {
+  .ex-shape { grid-template-columns: 232px minmax(0, 1fr); column-gap: var(--space-7); align-items: start; }
+  .ex-index { display: block; position: sticky; top: 64px; max-height: calc(100vh - 88px); overflow-y: auto; scrollbar-width: thin; }
+}
+.ex-index h3, .ex-group { font: 500 12px/1.3 var(--font-mono); letter-spacing: .06em; text-transform: uppercase; color: var(--ink-3); }
+.ex-index h3 { margin: var(--space-4) 0 var(--space-1); }
+.ex-index h3:first-child { margin-top: var(--space-2); }
+.ex-index button { display: flex; width: 100%; min-height: 44px; align-items: center; justify-content: space-between; gap: var(--space-3);
+                   padding: 4px 0; border: 0; border-top: 1px solid var(--rule); background: none; color: var(--ink-2);
+                   font: inherit; font-size: 14px; text-align: left; cursor: pointer; }
+.ex-index button:hover { color: var(--ink); }
+.ex-index button i { font-style: normal; font-variant-numeric: tabular-nums; color: var(--ink-3); }
+.ex-index button[data-empty] { color: var(--ink-3); }
+
+.ex-group { margin: var(--space-6) 0 0; padding-bottom: var(--space-2); }
+.ex-group:first-child { margin-top: var(--space-2); }
+.ex-group small { font: 400 var(--text-sm)/1.4 var(--font-sans); letter-spacing: 0; text-transform: none; margin-left: var(--space-2); }
+
+/* one section = one line of his list */
+.ex-sec { border-top: 1px solid var(--ink); padding: var(--space-4) 0 var(--space-5); scroll-margin-top: 64px; }
+.ex-sec.flash { animation: ex-flash 1.2s ease-out; }
+@keyframes ex-flash { from { background: var(--paper-2); } to { background: transparent; } }
+.ex-sec-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-4); }
+.ex-sec-words { min-width: 0; }
+.ex-eyebrow { font: 500 12px/1.4 var(--font-mono); letter-spacing: .06em; text-transform: uppercase; color: var(--ink-3); margin: 0 0 6px; }
+.ex-eyebrow b { color: var(--ink); font-weight: 600; }
+.ex-quote { margin: 0; max-width: 34em; color: var(--ink); font-size: clamp(17px, 0.5vw + 15px, 21px); line-height: 1.32; font-weight: 500;
+            letter-spacing: -0.005em; text-wrap: pretty; }
+.ex-quote.said::before { content: "“"; } .ex-quote.said::after { content: "”"; }
+.ex-prov { margin: 6px 0 0; font-size: var(--text-sm); color: var(--ink-3); }
+.shell-doc p.ex-prov, .shell-doc p.ex-quote { max-width: none; }
+.shell-doc p.ex-quote { max-width: 34em; color: var(--ink); }
+.shell-doc .ex-sec.is-quiet p.ex-quote { color: var(--ink-2); }
+.shell-doc p.ex-prov, .shell-doc p.ex-eyebrow, .shell-doc p.ex-equip, .shell-doc p.ex-none { color: var(--ink-3); }
+.shell-doc p.ex-eyebrow { max-width: none; margin: 0 0 6px; }
+.shell-doc p.ex-quote { margin: 0; }
+.shell-doc p.ex-prov { margin: 6px 0 0; }
+.shell-doc .is-empty p.ex-eyebrow { margin: 0; }
+.ex-state { flex: none; display: inline-flex; border: 1px solid var(--rule); border-radius: var(--radius); overflow: hidden; }
+.ex-state button { min-height: 44px; min-width: 56px; padding: 0 12px; border: 0; background: none; color: var(--ink-3);
+                   font: inherit; font-size: var(--text-sm); cursor: pointer; white-space: nowrap; }
+.ex-state button + button { border-left: 1px solid var(--rule); }
+.ex-state button[data-default] { color: var(--ink); box-shadow: inset 0 -2px 0 var(--ink); }      /* what the chats say */
+.ex-state button[aria-pressed="true"] { background: var(--ink); color: var(--paper); font-weight: 600; }   /* what he tapped */
+.ex-sec.is-quiet { border-top-color: var(--rule); padding: var(--space-3) 0; }
+.ex-sec.is-quiet .ex-quote { font-size: var(--text-base); color: var(--ink-2); font-weight: 400; }
+.ex-sec.is-empty { border-top-color: var(--rule); padding: var(--space-2) 0; }
+.ex-sec.is-empty .ex-sec-head { align-items: center; }
+.ex-sec.is-empty .ex-eyebrow { margin: 0; }
+@media (max-width: 719px) {   /* phone: his words get the full width, the two buttons sit under them */
+  .ex-sec:not(.is-empty) .ex-sec-head { flex-direction: column; gap: var(--space-3); }
+}
+.ex-err { color: var(--accent); font-size: var(--text-sm); margin: 4px 0 0; }
+
+.ex-rows { margin-top: var(--space-3); }
+.ex-row { border-top: 1px solid var(--rule); }
+.ex-row-head { display: grid; grid-template-columns: 104px minmax(0, 1fr) 20px; gap: var(--space-3); align-items: center; width: 100%;
+               min-height: 72px; padding: var(--space-2) 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.ex-row-head img { width: 104px; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 2px; background: var(--paper-2); display: block; }
+.ex-row-title { font-weight: 600; line-height: 1.28; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.ex-row-meta { display: block; margin-top: 3px; font-size: var(--text-sm); color: var(--ink-3); font-variant-numeric: tabular-nums; line-height: 1.4; }
+.ex-row-meta b { font-weight: 400; color: inherit; }                   /* a tag of something not known to be current: plain */
+.ex-row-meta b.on { font-weight: 600; color: var(--ink); }              /* a tag of something current: ink */
+.ex-check { white-space: nowrap; }
+.ex-check::before { content: "○ "; }
+.ex-chev { font-family: var(--font-mono); color: var(--ink-3); text-align: center; }
+.ex-row-head[aria-expanded="true"] .ex-chev { color: var(--ink); }
+@media (min-width: 720px) {
+  .ex-row-head { grid-template-columns: 144px minmax(0, 1fr) 24px; gap: var(--space-4); min-height: 96px; }
+  .ex-row-head img { width: 144px; }
+  .ex-row-title { font-size: var(--text-lg); }
+}
+.ex-sheet { display: grid; gap: var(--space-4); padding: var(--space-2) 0 var(--space-5); }
+@media (min-width: 720px) { .ex-sheet { grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: var(--space-5); } }
+.ex-sheet .ex-points { margin: 0 0 var(--space-3); }
+.ex-sheet .ex-summary { margin: 0 0 var(--space-3); max-width: 62ch; }
+.ex-tags { margin: 0 0 var(--space-3); display: grid; gap: 2px; font-size: var(--text-sm); color: var(--ink-3); }
+.ex-tags div { display: flex; flex-wrap: wrap; gap: 0 var(--space-2); align-items: baseline; }
+.ex-tags dt, .ex-tags span.k { flex: none; min-width: 5.5em; }
+.ex-tags button { min-height: 44px; padding: 0; border: 0; background: none; color: var(--ink); font: inherit; text-align: left;
+                  text-decoration: underline; text-decoration-color: var(--rule); text-underline-offset: 3px; cursor: pointer; }
+.ex-more { display: inline-flex; align-items: center; min-height: 44px; margin-top: var(--space-1); padding: 0; border: 0; background: none;
+           color: var(--ink-2); font: inherit; font-size: var(--text-sm); font-weight: 600; cursor: pointer;
+           text-decoration: underline; text-decoration-color: var(--rule); text-underline-offset: 4px; }
+.ex-none { margin: var(--space-5) 0 0; padding-top: var(--space-3); border-top: 1px solid var(--rule); font-size: var(--text-sm); color: var(--ink-3); max-width: 70ch; }
+
+/* cards (the All view) and shared pieces */
+.ex-filters { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: 0 0 var(--space-5); }
 .ex-list { display: grid; gap: var(--space-5); grid-template-columns: repeat(auto-fill, minmax(min(100%, 380px), 1fr)); }
 .ex-card { border: 1px solid var(--rule); border-radius: var(--radius); background: var(--paper); overflow: hidden;
            display: flex; flex-direction: column; }
@@ -32,6 +153,7 @@
 .ex-points li { color: var(--ink); }
 .ex-equip { font-size: var(--text-sm); color: var(--ink-3); margin: 0; }
 .ex-actions { display: flex; gap: var(--space-2); margin-top: auto; padding-top: var(--space-2); }
+.ex-sheet .ex-actions { margin-top: var(--space-3); padding-top: 0; }
 .ex-btn { flex: 1; min-height: 44px; display: inline-flex; align-items: center; justify-content: center;
           border: 1px solid var(--rule); border-radius: var(--radius); background: transparent; color: var(--ink);
           font: inherit; font-weight: 600; text-decoration: none; cursor: pointer; }
@@ -44,78 +166,249 @@
 .ex-fold ul { list-style: none; padding: 0; margin: var(--space-2) 0 0; display: grid; gap: var(--space-3); }
 .ex-fold li { font-size: var(--text-sm); color: var(--ink-3); }
 .ex-fold li a { color: var(--ink); font-weight: 500; }
-.ex-status { font-size: var(--text-sm); color: var(--ink-3); margin: 0 0 var(--space-4); }
+.ex-lens button:focus-visible, .ex-state button:focus-visible, .ex-row-head:focus-visible, .ex-more:focus-visible,
+.ex-chip:focus-visible, .ex-index button:focus-visible, .ex-tags button:focus-visible, .ex-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { .ex-sec.flash { animation: none; } }
 </style>
 </head>
 <body class="shell-doc">
 <!--shell:header-->
 <main>
   <h1>Exercise · Future</h1>
-  <p class="ex-lede">Videos to do later: the ones from the Telegram bot and from YouTube likes that teach something to do
-    (exercise, mobility, pain, sleep, food, routines). Each one is downloaded to the Pi drive and summarised.</p>
   <p class="ex-status" id="status">Loading…</p>
-  <div class="ex-filters" id="filters" hidden></div>
-  <div class="ex-list" id="list"></div>
-  <details class="ex-fold" id="skipped-fold" hidden>
-    <summary id="skipped-sum">Skipped</summary>
-    <ul id="skipped"></ul>
-  </details>
+  <div class="ex-lens" id="lens" role="tablist" aria-label="Views" hidden></div>
+  <p class="ex-derived" id="derived" hidden></p>
+  <details class="ex-narrow" id="narrow" hidden><summary id="narrow-sum"></summary><div id="narrow-body"></div></details>
+
+  <div class="ex-shape" id="shape" hidden>
+    <nav class="ex-index" id="index" aria-label="In this view"></nav>
+    <div id="sections"></div>
+  </div>
+  <p class="ex-derived ex-foot" id="derived-full" hidden></p>
+
+  <div id="flat" hidden>
+    <p class="ex-lede">Videos to do later: the ones from the Telegram bot and from YouTube likes that teach something to do
+      (exercise, mobility, pain, sleep, food, routines). Each one is downloaded to the Pi drive and summarised. Newest first.</p>
+    <div class="ex-filters" id="filters" hidden></div>
+    <div class="ex-list" id="list"></div>
+    <details class="ex-fold" id="skipped-fold" hidden>
+      <summary id="skipped-sum">Skipped</summary>
+      <ul id="skipped"></ul>
+    </details>
+  </div>
 </main>
 <script>
 (() => {
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const len = (s) => { if (!s) return ""; const m = Math.floor(s / 60), x = s % 60; return m >= 60 ? `${Math.floor(m/60)}:${String(m%60).padStart(2,"0")}:${String(x).padStart(2,"0")}` : `${m}:${String(x).padStart(2,"0")}`; };
-  const day = (t) => {
-    if (!t) return "";
-    const d = new Date(t * 1000);
+  const fmt = (d) => {
     const o = { day: "numeric", month: "short" };
     if (d.getFullYear() !== new Date().getFullYear()) o.year = "numeric";
     return d.toLocaleDateString(undefined, o);
   };
+  const day = (t) => (t ? fmt(new Date(t * 1000)) : "");
+  const isoDay = (s) => { const d = new Date(String(s) + "T12:00:00"); return isNaN(d) ? String(s || "") : fmt(d); };
+  const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
   const SRC = { telegram: "Telegram", like: "Liked", saved: "Saved", test: "Test" };
-  let videos = [], filter = "all";
 
-  function card(v) {
-    const thumb = `https://i.ytimg.com/vi/${encodeURIComponent(v.id)}/hqdefault.jpg`;
-    const pts = (v.key_points || []).map((p) => `<li>${esc(p)}</li>`).join("");
-    const eq = (v.equipment || []).length ? `<p class="ex-equip">Needs: ${esc(v.equipment.join(", "))}</p>` : "";
+  let videos = [], vocab = null, state = {}, lens = "all", catFilter = "all", stateErr = null;
+  const narrow = {};            // facet key -> Set of slugs (any of them within a facet, all facets together)
+  const openRows = new Set();   // "<section key>|<video id>"
+  const showAll = new Map();    // section key -> true (all rows) | false (none)
+  const playing = new Set();    // media keys with a <video> in them
+  const wide = () => window.matchMedia("(min-width: 720px)").matches;
+
+  // ---------- vocabulary helpers (everything here is generic over the facets in the data) ----------
+  const facets = () => (vocab && vocab.facets) || [];
+  const facet = (k) => facets().find((f) => f.key === k);
+  const lensFacets = () => facets().filter((f) => f.lens);
+  const itemOf = (f, slug) => f.items.find((i) => i.slug === slug);
+  const tagsOf = (v, k) => (v.tags && Array.isArray(v.tags[k]) ? v.tags[k] : []);
+  // What holds for one item: his tap when there is one, otherwise only what the vocabulary's status says.
+  const eff = (f, it) => {
+    if (!f.stateful) return { v: "on", by: null };
+    const s = (state[f.key] || {})[it.slug];
+    if (s && (s.value === "on" || s.value === "off")) return { v: s.value, by: "you", at: s.set_at };
+    return { v: it.status === "active" ? "on" : "unknown", by: "chats" };
+  };
+  const passNarrow = (v) => Object.entries(narrow).every(([k, set]) => !set.size || tagsOf(v, k).some((s) => set.has(s)));
+  const keptAll = () => videos.filter((v) => v.status === "kept");
+  const kept = () => keptAll().filter(passNarrow);
+  const narrowed = () => Object.values(narrow).some((s) => s.size);
+  // How many of a video's tags in the OTHER stateful facets are "on": those rows come first.
+  const onScore = (v, exceptKey) => facets().filter((f) => f.stateful && f.key !== exceptKey).reduce((n, f) =>
+    n + tagsOf(v, f.key).filter((s) => { const it = itemOf(f, s); return it && eff(f, it).v === "on"; }).length, 0);
+
+  // ---------- pieces ----------
+  function media(v, key) {
+    const id = encodeURIComponent(v.id);
+    if (playing.has(key)) return `<div class="ex-media" data-media="${esc(key)}"><video controls autoplay playsinline preload="metadata" src="/exercise/media/${id}"></video></div>`;
+    return `<div class="ex-media" data-media="${esc(key)}"><img loading="lazy" alt="" src="https://i.ytimg.com/vi/${id}/hqdefault.jpg">${v.duration_s ? `<span class="ex-len">${len(v.duration_s)}</span>` : ""}</div>`;
+  }
+  function actions(v, key) {
+    const play = playing.has(key) ? `<button type="button" class="ex-btn primary" disabled>Playing</button>`
+      : v.has_video ? `<button type="button" class="ex-btn primary" data-play="${esc(key)}" data-vid="${esc(v.id)}">Play</button>`
+      : `<button type="button" class="ex-btn" disabled>Not downloaded</button>`;
+    return `<div class="ex-actions">${play}<a class="ex-btn" href="${esc(v.url)}" target="_blank" rel="noopener">YouTube ↗</a></div>`;
+  }
+  const points = (v) => { const p = (v.key_points || []).map((x) => `<li>${esc(x)}</li>`).join(""); return p ? `<ol class="ex-points">${p}</ol>` : ""; };
+  const equip = (v) => ((v.equipment || []).length ? `<p class="ex-equip">Needs: ${esc(v.equipment.join(", "))}</p>` : "");
+  const when = (v) => (v.shared_at ? "shared " + day(v.shared_at) : day(v.done_at || v.first_seen));
+
+  function card(v) {            // the All view's card (the first version of this page)
+    const key = "all|" + v.id;
     return `<article class="ex-card" data-id="${esc(v.id)}">
-      <div class="ex-media"><img loading="lazy" alt="" src="${thumb}">${v.duration_s ? `<span class="ex-len">${len(v.duration_s)}</span>` : ""}</div>
+      ${media(v, key)}
       <div class="ex-body">
         <h2 class="ex-title">${esc(v.title || v.id)}</h2>
         <div class="ex-meta">
           ${v.category ? `<span class="ex-tag cat">${esc(v.category)}</span>` : ""}
           ${(v.sources || []).map((s) => `<span class="ex-tag">${esc(SRC[s] || s)}</span>`).join("")}
-          <span>${esc(v.channel || "")}</span><span>· ${v.shared_at ? "shared " + day(v.shared_at) : day(v.done_at || v.first_seen)}</span>
+          <span>${esc(v.channel || "")}</span><span>· ${when(v)}</span>
         </div>
         ${v.summary ? `<p class="ex-summary">${esc(v.summary)}</p>` : ""}
-        ${pts ? `<ol class="ex-points">${pts}</ol>` : ""}
-        ${eq}
-        <div class="ex-actions">
-          ${v.has_video ? `<button type="button" class="ex-btn primary" data-play="${esc(v.id)}">Play</button>` : `<button type="button" class="ex-btn" disabled>Not downloaded</button>`}
-          <a class="ex-btn" href="${esc(v.url)}" target="_blank" rel="noopener">YouTube ↗</a>
-        </div>
+        ${points(v)}${equip(v)}${actions(v, key)}
       </div>
     </article>`;
   }
 
-  function render() {
-    const kept = videos.filter((v) => v.status === "kept");
-    const cats = [...new Set(kept.map((v) => v.category).filter(Boolean))].sort();
-    const f = $("filters");
+  // Labels of a video's tags in the other lenses, the "on" ones first.
+  function fits(v, f) {
+    const out = [];
+    for (const g of lensFacets()) {
+      if (g.key === f.key || !g.stateful) continue;
+      for (const s of tagsOf(v, g.key)) { const it = itemOf(g, s); if (it) out.push({ label: it.label, on: eff(g, it).v === "on" }); }
+    }
+    out.sort((a, b) => b.on - a.on);
+    const head = out.slice(0, 2).map((x) => `<b class="${x.on ? "on" : ""}">${esc(x.label)}</b>`).join(", ");
+    return head ? ` · ${head}${out.length > 2 ? ` +${out.length - 2}` : ""}` : "";
+  }
+  function checks(v) {
+    const out = [];
+    for (const g of facets()) if (g.note) for (const s of tagsOf(v, g.key)) { const it = itemOf(g, s); if (it) out.push(`<span class="ex-check">${esc(g.label)} ${esc(it.label)}</span>`); }
+    return out.length ? " · " + out.join(" ") : "";
+  }
+  function tagLines(v) {
+    const rows = [];
+    for (const g of facets()) {
+      const its = tagsOf(v, g.key).map((s) => itemOf(g, s)).filter(Boolean);
+      if (!its.length) continue;
+      const vals = g.lens ? its.map((it) => `<button type="button" data-jump="${esc(g.key)}/${esc(it.slug)}">${esc(it.label)}</button>`).join("")
+                          : `<span>${its.map((it) => esc(it.label)).join(", ")}</span>`;
+      rows.push(`<div><span class="k">${esc(g.label)}</span>${vals}</div>`);
+    }
+    return rows.length ? `<div class="ex-tags">${rows.join("")}</div>` : "";
+  }
+  function row(v, f, secKey) {
+    const key = secKey + "|" + v.id, open = openRows.has(key);
+    const n = (v.key_points || []).length;
+    const head = `<button type="button" class="ex-row-head" data-row="${esc(key)}" aria-expanded="${open}">
+        <img loading="lazy" alt="" src="https://i.ytimg.com/vi/${encodeURIComponent(v.id)}/mqdefault.jpg">
+        <span><span class="ex-row-title">${esc(v.title || v.id)}</span>
+          <span class="ex-row-meta">${[len(v.duration_s), n ? plural(n, "step") : ""].filter(Boolean).join(" · ")}${f ? fits(v, f) : ""}${checks(v)}</span></span>
+        <span class="ex-chev" aria-hidden="true">${open ? "–" : "+"}</span></button>`;
+    if (!open) return `<div class="ex-row">${head}</div>`;
+    return `<div class="ex-row">${head}<div class="ex-sheet">
+        <div>${media(v, key)}${actions(v, key)}</div>
+        <div>${points(v)}${v.summary ? `<p class="ex-summary">${esc(v.summary)}</p>` : ""}${equip(v)}${tagLines(v)}
+          <p class="ex-equip">${esc([v.channel, (v.sources || []).map((s) => SRC[s] || s).join(" + "), when(v)].filter(Boolean).join(" · "))}</p></div>
+      </div></div>`;
+  }
+  function rowsBlock(vids, f, secKey, dflt) {
+    const all = showAll.has(secKey) ? showAll.get(secKey) : null;
+    const n = all === true ? vids.length : all === false ? 0 : Math.min(dflt, vids.length);
+    // an opened row stays visible even when the section is folded back
+    const shown = vids.filter((v, i) => i < n || openRows.has(secKey + "|" + v.id));
+    let more = "";
+    if (shown.length < vids.length) more = `<button type="button" class="ex-more" data-more="${esc(secKey)}" data-to="1">${shown.length ? `Show all ${vids.length}` : `Show ${plural(vids.length, "video")}`}</button>`;
+    else if (vids.length > dflt) more = `<button type="button" class="ex-more" data-more="${esc(secKey)}" data-to="0">Show fewer</button>`;
+    return (shown.length ? `<div class="ex-rows">${shown.map((v) => row(v, f, secKey)).join("")}</div>` : "") + more;
+  }
+  function stateCtl(f, it, e) {
+    if (!f.stateful) return "";
+    const st = f.states || { on: "On", off: "Off" };
+    const b = (val) => `<button type="button" data-state="${val}" data-facet="${esc(f.key)}" data-slug="${esc(it.slug)}"
+        aria-pressed="${e.by === "you" && e.v === val}"${e.by === "chats" && e.v === val ? " data-default" : ""}>${esc(st[val] || val)}</button>`;
+    return `<div class="ex-state" role="group" aria-label="${esc(it.label)}">${b("on")}${b("off")}</div>`;
+  }
+  function prov(f, it, e) {
+    if (!f.stateful) return "";
+    const chats = [it.status_note || it.status ? `chats: ${it.status_note || it.status}` : "", it.last_said ? `last said ${isoDay(it.last_said)}` : ""].filter(Boolean).join(" · ");
+    const you = e.by === "you" ? `you set this ${day(e.at)} · tap it again to go back to the chats · ` : "";
+    const err = stateErr && stateErr.key === f.key + "/" + it.slug ? `<p class="ex-err">${esc(stateErr.msg)}</p>` : "";
+    return `<p class="ex-prov">${esc(you + chats)}</p>${err}`;
+  }
+  function section(f, g) {
+    const { it, e, vids } = g, secKey = f.key + "/" + it.slug;
+    const quiet = e.v !== "on";
+    const count = vids.length ? plural(vids.length, "video") : "no video yet";
+    const eyebrow = `<p class="ex-eyebrow"><b>${it.quote || !f.derived ? esc(it.label) : "read from your chats"}</b> · ${count}</p>`;
+    const id = `s-${f.key}-${it.slug}`;
+    if (!vids.length) return `<section class="ex-sec is-empty" id="${esc(id)}"><div class="ex-sec-head"><div class="ex-sec-words">${eyebrow}</div>${stateCtl(f, it, e)}</div>${f.stateful && e.by === "you" ? prov(f, it, e) : ""}</section>`;
+    const words = it.quote ? `<p class="ex-quote said">${esc(it.quote)}</p>` : f.derived ? `<p class="ex-quote">${esc(it.label)}</p>` : "";
+    const said = it.quote && it.quote_date ? `you, ${isoDay(it.quote_date)}` : "";
+    const p = f.stateful ? prov(f, it, e).replace('<p class="ex-prov">', `<p class="ex-prov">${said ? esc(said) + " · " : ""}`) : (said ? `<p class="ex-prov">${esc(said)}</p>` : "");
+    return `<section class="ex-sec${quiet ? " is-quiet" : ""}" id="${esc(id)}">
+      <div class="ex-sec-head"><div class="ex-sec-words">${eyebrow}${words}${p}</div>${stateCtl(f, it, e)}</div>
+      ${rowsBlock(vids, f, secKey, quiet ? 0 : (wide() ? 4 : 2))}</section>`;
+  }
+  function looseSection(f, key, title, note, vids, dflt) {
+    if (!vids.length) return "";
+    return `<section class="ex-sec is-quiet" id="s-${esc(f.key)}-${key}"><div class="ex-sec-head"><div class="ex-sec-words">
+      <p class="ex-eyebrow"><b>${esc(title)}</b> · ${plural(vids.length, "video")}</p>${note ? `<p class="ex-prov">${esc(note)}</p>` : ""}</div></div>
+      ${rowsBlock(vids, null, f.key + "/" + key, dflt)}</section>`;
+  }
+
+  // ---------- views ----------
+  function renderLens(f) {
+    const list = kept();
+    const byScore = (a, b) => onScore(b, f.key) - onScore(a, f.key) || (b.done_at || 0) - (a.done_at || 0);
+    const groups = { on: [], unknown: [], off: [] };
+    for (const it of f.items) {
+      const e = eff(f, it);
+      groups[e.v].push({ it, e, vids: list.filter((v) => tagsOf(v, f.key).includes(it.slug)).sort(byScore) });
+    }
+    const st = f.states || { on: "On", off: "Off" };
+    const titles = { on: f.stateful ? st.on : "", unknown: "Not known", off: st.off };
+    const notes = { on: "", unknown: "no later chat says · one tap on either button sorts it", off: "you set these" };
+    let html = "", idx = "", empties = [];
+    for (const k of ["on", "unknown", "off"]) {
+      let gs = groups[k];
+      if (!f.stateful) { empties = gs.filter((g) => !g.vids.length); gs = gs.filter((g) => g.vids.length); }
+      if (!gs.length) continue;
+      if (titles[k]) { html += `<h2 class="ex-group">${esc(titles[k])}${notes[k] ? `<small>${esc(notes[k])}</small>` : ""}</h2>`; idx += `<h3>${esc(titles[k])}</h3>`; }
+      gs = [...gs.filter((g) => g.vids.length), ...gs.filter((g) => !g.vids.length)];
+      html += gs.map((g) => section(f, g)).join("");
+      idx += gs.map((g) => `<button type="button" data-jump="${esc(f.key)}/${esc(g.it.slug)}"${g.vids.length ? "" : " data-empty"}><span>${esc(f.derived ? g.it.label.replace(/\s*\(.*?\)\s*/g, " ") : g.it.label)}</span><i>${g.vids.length || ""}</i></button>`).join("");
+    }
+    const none = list.filter((v) => v.tags && !tagsOf(v, f.key).length).sort(byScore);
+    const untagged = list.filter((v) => !v.tags);
+    html += looseSection(f, "none", f.none_label || "Other", "", none, wide() ? 4 : 2);
+    html += looseSection(f, "untagged", "Not tagged yet", "tagged on the next pipeline tick", untagged, 2);
+    if (none.length || untagged.length) idx += `<h3>&nbsp;</h3>`;
+    if (none.length) idx += `<button type="button" data-jump="${esc(f.key)}/none"><span>${esc(f.none_label || "Other")}</span><i>${none.length}</i></button>`;
+    if (untagged.length) idx += `<button type="button" data-jump="${esc(f.key)}/untagged"><span>Not tagged yet</span><i>${untagged.length}</i></button>`;
+    if (empties.length) html += `<p class="ex-none">No video yet for: ${empties.map((g) => esc(g.it.label)).join(" · ")}</p>`;
+    if (!list.length) html = `<p class="ex-none">${narrowed() ? "Nothing matches what is narrowed. Tap Narrow to widen it." : "Nothing kept yet."}</p>`;
+    $("sections").innerHTML = html;
+    $("index").innerHTML = idx;
+  }
+
+  function renderFlat() {
+    const list = kept();
+    const cats = [...new Set(list.map((v) => v.category).filter(Boolean))].sort();
+    if (catFilter !== "all" && !cats.includes(catFilter)) catFilter = "all";
+    const fl = $("filters");
     if (cats.length > 1) {
-      f.hidden = false;
-      f.innerHTML = ["all", ...cats].map((c) => `<button type="button" class="ex-chip" data-cat="${esc(c)}" aria-pressed="${c === filter}">${c === "all" ? `All (${kept.length})` : `${esc(c)} (${kept.filter((v) => v.category === c).length})`}</button>`).join("");
-    } else f.hidden = true;
-    const shown = kept.filter((v) => filter === "all" || v.category === filter);
+      fl.hidden = false;
+      fl.innerHTML = ["all", ...cats].map((c) => `<button type="button" class="ex-chip" data-cat="${esc(c)}" aria-pressed="${c === catFilter}">${c === "all" ? `All (${list.length})` : `${esc(c)} (${list.filter((v) => v.category === c).length})`}</button>`).join("");
+    } else fl.hidden = true;
+    const shown = list.filter((v) => catFilter === "all" || v.category === catFilter);
     $("list").innerHTML = shown.length ? shown.map(card).join("") : `<div class="ex-empty">
       <p><strong>Nothing here yet.</strong></p>
       <p>Send a YouTube link to the Telegram bot (@ship_computer_bot), or like a video on YouTube.
       Exercise, mobility, sleep and food videos land here within about half an hour, downloaded and summarised.</p></div>`;
-    const pend = videos.filter((v) => v.status === "pending").length;
-    const failed = videos.filter((v) => v.status === "failed").length;
-    $("status").textContent = `${kept.length} kept` + (pend ? ` · ${pend} being checked` : "") + (failed ? ` · ${failed} failed` : "");
     const skipped = videos.filter((v) => v.status === "skipped" || v.status === "failed");
     $("skipped-fold").hidden = !skipped.length;
     $("skipped-sum").textContent = `Skipped (${skipped.length})`;
@@ -123,19 +416,115 @@
       — ${esc(v.status === "failed" ? "could not process: " + (v.error || "") : v.reason || "")}</li>`).join("");
   }
 
-  document.addEventListener("click", (e) => {
-    const chip = e.target.closest("[data-cat]");
-    if (chip) { filter = chip.dataset.cat; render(); return; }
-    const play = e.target.closest("[data-play]");
-    if (play) {
-      const media = play.closest(".ex-card").querySelector(".ex-media");
-      media.innerHTML = `<video controls autoplay playsinline preload="metadata" src="/exercise/media/${encodeURIComponent(play.dataset.play)}"></video>`;
-      play.disabled = true; play.textContent = "Playing";
-    }
-  });
+  function renderNarrow() {
+    const nf = facets().filter((f) => f.narrow), all = keptAll();
+    $("narrow").hidden = !nf.length || !all.some((v) => v.tags);
+    if ($("narrow").hidden) return;
+    const picked = nf.flatMap((f) => [...(narrow[f.key] || [])].map((s) => (itemOf(f, s) || {}).label)).filter(Boolean);
+    $("narrow-sum").innerHTML = picked.length ? `Narrowed to <b>${esc(picked.join(" · "))}</b> · ${kept().length} of ${all.length}` : "Narrow";
+    $("narrow-body").innerHTML = nf.map((f) => {
+      const chips = f.items.map((it) => ({ it, n: all.filter((v) => tagsOf(v, f.key).includes(it.slug)).length })).filter((x) => x.n)
+        .map((x) => `<button type="button" class="ex-chip" data-narrow="${esc(f.key)}/${esc(x.it.slug)}" aria-pressed="${!!(narrow[f.key] && narrow[f.key].has(x.it.slug))}">${esc(x.it.label)}<i>${x.n}</i></button>`).join("");
+      return chips ? `<div class="ex-narrow-row"><span>${esc(f.label)}</span>${chips}</div>` : "";
+    }).join("") + (picked.length ? `<div class="ex-narrow-row"><span></span><button type="button" class="ex-chip" data-narrow="clear">Clear</button></div>` : "");
+  }
 
-  fetch("/api/exercise").then((r) => r.json()).then((d) => { videos = d.videos || []; render(); })
-    .catch((e) => { $("status").textContent = `Could not load the list: ${e}`; });
+  function render() {
+    // keep a playing video's place across a re-render
+    const times = {};
+    document.querySelectorAll("[data-media] video").forEach((el) => { times[el.parentElement.dataset.media] = { t: el.currentTime, paused: el.paused }; });
+    const all = keptAll(), lf = lensFacets();
+    const shaped = !!lf.length;
+    if (lens !== "all" && !facet(lens)) lens = "all";
+    const pend = videos.filter((v) => v.status === "pending").length, failed = videos.filter((v) => v.status === "failed").length;
+    const tagged = all.filter((v) => v.tags).length;
+    $("status").textContent = `${all.length} kept` + (shaped ? ` · ${tagged} tagged` : "") + (pend ? ` · ${pend} being checked` : "") + (failed ? ` · ${failed} failed` : "");
+    $("lens").hidden = !shaped;
+    if (shaped) $("lens").innerHTML = [...lf.map((f) => [f.key, f.label]), ["all", `All ${all.length}`]]
+      .map(([k, l]) => `<button type="button" role="tab" data-lens="${esc(k)}" aria-selected="${k === lens}">${esc(l)}</button>`).join("");
+    const f = lens === "all" ? null : facet(lens);
+    $("derived").hidden = $("derived-full").hidden = !f;
+    if (f) {
+      $("derived").textContent = "Grouped by model-made tags. They organise the list; they are not advice."
+        + (f.derived ? " The questions here were read from your chats; they are not your words." : "");
+      $("derived-full").textContent = `How this view is made: a model tagged each video from its summary, with a vocabulary read from your chats${vocab.version ? ` (version ${vocab.version})` : ""}. `
+        + `Quoted lines are your own words from those chats, as typed. Nothing is hidden because of a tag; a “○” note only says the tag model thinks the moves load that area.`
+        + (f.stateful ? " On the two buttons: underlined = what the chats say, filled = what you tapped (tap it again to go back). Your taps are kept on the desktop." : "");
+    }
+    renderNarrow();
+    $("shape").hidden = !f; $("flat").hidden = !!f;
+    if (f) renderLens(f); else renderFlat();
+    document.querySelectorAll("[data-media] video").forEach((el) => {
+      const s = times[el.parentElement.dataset.media];
+      if (s) { el.currentTime = s.t; if (s.paused) { el.autoplay = false; el.pause(); } }
+    });
+  }
+
+  function setLens(k, remember = true) {
+    lens = k;
+    if (remember) { try { localStorage.setItem("exf-lens", k); } catch (e) {} }
+    if (location.hash.slice(1).split("/")[0] !== k) history.replaceState(null, "", "#" + k);
+  }
+  function jump(target) {
+    const [k, slug] = target.split("/");
+    if (!facet(k)) return;
+    setLens(k);
+    if (slug) showAll.set(k + "/" + slug, true);
+    render();
+    const el = slug && document.getElementById(`s-${k}-${slug}`);
+    if (el) { el.scrollIntoView({ block: "start", behavior: "auto" }); el.classList.add("flash"); }
+  }
+  async function saveState(fk, slug, val) {
+    const prev = (state[fk] || {})[slug], key = fk + "/" + slug;
+    const cur = prev && prev.value;
+    const value = cur === val ? null : val;            // the same button again = back to what the chats say
+    state[fk] = { ...(state[fk] || {}) };
+    if (value) state[fk][slug] = { value, set_at: Date.now() / 1000 }; else delete state[fk][slug];
+    stateErr = null; render();
+    try {
+      const r = await fetch("/api/exercise/state", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ facet: fk, slug, value }) });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      state = (await r.json()).state || {};
+    } catch (e) {
+      if (prev) state[fk][slug] = prev; else delete state[fk][slug];
+      stateErr = { key, msg: `Not saved (${e.message}). Nothing changed.` };
+    }
+    render();
+    const el = document.getElementById(`s-${fk}-${slug}`);
+    if (el) { el.scrollIntoView({ block: "nearest" }); el.classList.add("flash"); }
+  }
+
+  document.addEventListener("click", (e) => {
+    const t = (sel) => e.target.closest(sel);
+    let el;
+    if ((el = t("[data-lens]"))) { setLens(el.dataset.lens); render(); return; }
+    if ((el = t("[data-state]"))) { saveState(el.dataset.facet, el.dataset.slug, el.dataset.state); return; }
+    if ((el = t("[data-play]"))) { playing.add(el.dataset.play); render(); return; }
+    if ((el = t("[data-jump]"))) { jump(el.dataset.jump); return; }
+    if ((el = t("[data-more]"))) { showAll.set(el.dataset.more, el.dataset.to === "1"); if (el.dataset.to !== "1") [...openRows].filter((k) => k.startsWith(el.dataset.more + "|")).forEach((k) => { openRows.delete(k); playing.delete(k); }); render(); return; }
+    if ((el = t("[data-row]"))) { const k = el.dataset.row; if (openRows.has(k)) { openRows.delete(k); playing.delete(k); } else openRows.add(k); render(); return; }
+    if ((el = t("[data-narrow]"))) {
+      if (el.dataset.narrow === "clear") Object.keys(narrow).forEach((k) => delete narrow[k]);
+      else { const [k, s] = el.dataset.narrow.split("/"); (narrow[k] = narrow[k] || new Set()); narrow[k].has(s) ? narrow[k].delete(s) : narrow[k].add(s); }
+      render(); return;
+    }
+    if ((el = t("[data-cat]"))) { catFilter = el.dataset.cat; render(); return; }
+  });
+  let lastWide = wide();
+  window.addEventListener("resize", () => { if (wide() !== lastWide) { lastWide = wide(); render(); } });
+  window.addEventListener("hashchange", () => { const h = location.hash.slice(1); if (h && (h === "all" || facet(h.split("/")[0]))) { h.includes("/") ? jump(h) : (setLens(h), render()); } });
+
+  Promise.all([
+    fetch("/api/exercise").then((r) => r.json()),
+    fetch("/api/exercise/shape").then((r) => (r.ok ? r.json() : {})).catch(() => ({})),
+  ]).then(([d, s]) => {
+    videos = d.videos || []; vocab = s.vocab || null; state = s.state || {};
+    const lf = lensFacets(), h = location.hash.slice(1);
+    let saved = null; try { saved = localStorage.getItem("exf-lens"); } catch (e) {}
+    const want = h.split("/")[0] || saved;
+    lens = lf.length ? (want === "all" || facet(want) ? want : lf[0].key) : "all";
+    if (h.includes("/") && facet(lens)) jump(h); else render();
+  }).catch((e) => { $("status").textContent = `Could not load the list: ${e}`; });
 })();
 </script>
 </body>

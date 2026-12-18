@@ -457,10 +457,11 @@ def parse_tags(text: str, vocab: dict) -> dict:
     capped at the facet's max. Raises ValueError when there is no JSON object."""
     t = (text or "").strip()
     t = re.sub(r"^```(?:json)?\s*|\s*```$", "", t)
-    a, b = t.find("{"), t.rfind("}")
-    if a < 0 or b < a:
+    a = t.find("{")
+    if a < 0:
         raise ValueError(f"no JSON object in reply: {t[:200]!r}")
-    v = json.loads(t[a:b + 1])
+    # The FIRST object only: the model sometimes adds a sentence (or a second object) after it.
+    v, _end = json.JSONDecoder().raw_decode(t[a:])
     if not isinstance(v, dict):
         raise ValueError("reply is not a JSON object")
     out = {}
