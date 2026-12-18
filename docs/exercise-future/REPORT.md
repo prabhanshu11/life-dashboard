@@ -1,29 +1,30 @@
-# REPORT — lane EXERCISE-FUTURE-1218 (2026-12-18, 10:56–11:40 IST)
+# REPORT — lane EXERCISE-FUTURE-1218 (2026-12-18, rounds 1-3; this repo is public: ids and counts only)
 
-**ON:** page http://192.168.0.103:8090/exercise ("Exercise · Future", nav entry "Exercise" after Content), API `/api/exercise`.
-Desktop `omarchy-desktop`: `life-exercise-sync.timer` (10 min) → `life-exercise-sync.service`; `life-dashboard.service` serves page + media.
-Laptop `omarchy`: `life-youtube-likes.timer` (30 min) → `life-youtube-likes.service`; tracked in local-bootstrapping `97d25e6` (`LB_USER_UNITS`).
-Media: `/mnt/pi-hdd/life-dashboard/exercise-future/<id>.mp4` + `<id>.info.json` (source, pipeline, created) [+ `.transcript.txt`].
-**First run (the newest 5 likes, as the demonstration; older 25 likes marked seen unprocessed):**
-| id | title | verdict | file |
-|---|---|---|---|
-| N1CaLhZdgnI | Stop Doing Rows: Try Gironda Pull-Ups Instead | kept, strength | N1CaLhZdgnI.mp4 7.7 MB |
-| xu0ngRdXbzk | Her Squat Mobility Warm-Up Is GOLD! | kept, mobility | xu0ngRdXbzk.mp4 2.8 MB |
-| h-z252yU6ag | SI Joint Pain & Training | kept, pain/rehab | h-z252yU6ag.mp4 1.9 MB |
-| pPM90CBudZg | Fisherman Shows How To Escape Great White | skipped (shark encounter) | — |
-| 5aISmfuHYuw | average pop the balloon video | skipped (comedy) | — |
-Telegram path: a marked test row with `OwLD_KWG7Xw` (socks/balance mobility short) appended to a COPY of the bot inbox, collected → kept, 1.6 MB, one bot line sent (`notified=1`). His real inbox untouched; no second poller.
-**Proofs:** `curl /exercise` → 200, 11835 B, `<h1>Exercise · Future</h1>`; `curl /api/exercise?status=kept` → 4 kept, counts {kept 4, skipped 2};
-`curl -H 'Range: bytes=0-1023' /exercise/media/N1CaLhZdgnI` → `206 Partial Content`, `content-range: bytes 0-1023/7684386`;
-laptop journal: `LAN 200: {"new":[5 ids],"seen":[]}`; tests `tests/test_exercise.py` 10 passed, `tests/test_site_shell.py` 10 passed.
-Screenshots (PNG tEXt source/pipeline/created): `screenshot-{390,1440}-{light,dark}.png` here.
-**Spend:** loop `exercise-future`, 10 ledger lines, 6 ok, USD 0.074 this week (cap USD 5).
-**Not done / different from the brief:**
-- The desktop's claude login has ENDED (`loginEnded=time_limit`, "cannot be renewed"): needs him to run `claude auth login` on the desktop.
-  Until then the Sonnet call runs on the laptop over ssh (`laptop-lan`, then `laptop` = Tailscale); while the laptop is away rows wait 30 min, no attempt spent. Each tick logs one USD-0 failed local line.
-- The desktop's `laptop-lan` ssh alias points at 192.168.0.104; the laptop is .105 now, so the calls went over Tailscale. Alias not changed (local-bootstrapping, his).
-- YouTube bot-checks the desktop ("Sign in to confirm you're not a bot") and 429s caption requests: downloads fall back to the mweb client (format 18, 360p);
-  4 of 6 verdicts were from title + description (no captions). Cookies on the desktop would fix both; that is his decision (his Google session on another disk).
-- `phone-file-transfer/telegram-send.py` does not exist on the desktop: the pipeline sends its one line with the same `~/.config/telegram-send/config` (sendMessage only).
-- Part D (bot router `youtube` route in star-trek-camera) NOT done: strek rules need a flag, `scripts/ship.sh`, and a restart-ledger entry for `strek-wrong-tap`; not clean in the time-box.
-  A-C do not need it: the collector reads every inbox row. With the desktop login ended, the Opus route should fail at sign-in (inferred, not tested), so a link costs nothing today but gets no sensible reply.
+**ON (desktop `omarchy-desktop`):** page http://192.168.0.103:8090/exercise, API `/api/exercise` (fields: API.md).
+Units: `life-dashboard.service`; `life-exercise-sync.timer` (10 min; 15 rows a tick while > 20 pending);
+`life-exercise-backfill.timer` (Thu 18:00 Asia/Kolkata, + 10 min after boot) -> `life-exercise-backfill.service`.
+Laptop `omarchy`: `life-youtube-likes.timer` (30 min). Media: `/mnt/pi-hdd/life-dashboard/exercise-future/`.
+
+**YouTube without his account (round 2):** bgutil PO-token provider 2.0.2 (script mode, node; built by deploy.sh in
+~/.local/share/bgutil-ytdlp-pot-provider) + player clients `web_embedded,android_vr`. Plain yt-dlp 2026.12.12: 0 formats
+("Sign in to confirm you're not a bot"). 6 clients x 2 videos: only web_embedded passed on both (1080p offered).
+3 test videos: 1080p offered on 3/3; captions 1/3 (caption endpoint answers HTTP 429 even with the token).
+Files: short side <= 720 (`-S res:720`), h264/m4a mp4, ffprobe-checked in `.partial/` before the rename.
+First backlog tick 15:39-15:55: 15 rows, 9 files so far all 720p; caption 429s wait 2 attempts, then judge blind.
+
+**Cost (ledger, Sonnet on the desktop):** with transcript mean USD 0.0123 (0.0072-0.0256, n=6), without 0.0058 (n=8).
+Transcript cap 12000 characters. ~66 s per row incl. 20 s pacing -> 300 videos ~ 5.5-6 h, ~USD 3.
+Loop cap USD 20/week (50 inside the window), overall 300; week resets Fri 10:35 IST.
+
+**Sources:** `telegram` (bot; one line back), `like`, `saved` (Saved Messages: 92 videos ingested 15:31, playlists
+listed not posted, no bot lines), `test` (hidden; the round-1 test card), `like-backfill` (older likes, `queued`).
+Ingest: `uv run --no-project collectors/saved_messages_ingest.py [--file F] [--dry-run]` on the laptop.
+
+**Backfill window (round 3):** Thu 18:00 -> Fri 10:30 IST; today's rows first, then queued newest like first; resumes
+each Thursday; one bot line when it closes. 4969 rows queued from the 5000-like list (31 already known, untouched).
+Dry run: `.venv/bin/python pi/exercise_pipeline.py --window-dry-run` (no Claude, no YouTube).
+Pi-hole: desktop resolves via 192.168.0.2 (then .1); client .103 is in group Default only; the YouTube deny rules
+sit in `bedtime-feeds` (night) and `always-video-phone`, neither on .103; 7 days of desktop YouTube queries: none blocked.
+
+**Not done / limits:** captions still 429 for ~2 in 3 videos (no anonymous fix found); part D (bot router) not done;
+the round-1 laptop `laptop-lan` alias (.104 vs .105) is no longer used (claude runs locally).
