@@ -1,0 +1,18 @@
+# YouTube likes reader, LAPTOP (life-dashboard docs/exercise-future/BRIEF.md part B).
+# Reads the newest 30 likes with his Chrome cookies (keyring unlocked in his session), POSTs
+# new ids to the desktop life dashboard (LAN 192.168.0.103:8090, else ssh desktop-auto).
+# Stores only ~/.local/state/life-dashboard/youtube-likes-seen.json; no video on the laptop.
+# Install: deploy/laptop/install.sh. Logs: journalctl --user -u life-youtube-likes
+[Unit]
+Description=Life Dashboard YouTube likes reader (laptop -> desktop Exercise · Future)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/prabhanshu/Programs/life-dashboard
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=/home/prabhanshu/.local/bin:/usr/local/bin:/usr/bin
+ExecStart=/usr/bin/uv run --no-project /home/prabhanshu/Programs/life-dashboard/collectors/youtube_likes.py
+Nice=10
+TimeoutStartSec=10min

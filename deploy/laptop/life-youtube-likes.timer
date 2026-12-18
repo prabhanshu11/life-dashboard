@@ -1,0 +1,10 @@
+[Unit]
+Description=Read new YouTube likes every 30 minutes while the laptop is awake
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
