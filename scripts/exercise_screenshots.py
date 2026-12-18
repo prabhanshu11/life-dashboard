@@ -8,6 +8,8 @@ metadata in each PNG (tEXt: source, pipeline, created). Saved under docs/exercis
     uv run scripts/exercise_screenshots.py [BASE_URL]      (default http://192.168.0.103:8090)
 """
 import datetime as dt
+import glob
+import os
 import sys
 from pathlib import Path
 
@@ -20,7 +22,14 @@ OUT = Path(__file__).resolve().parents[1] / "docs/exercise-future"
 PIPELINE = "life-dashboard/scripts/exercise_screenshots.py"
 
 with sync_playwright() as p:
-    b = p.chromium.launch()
+    # Use a cached Playwright browser when the pip package's own build is not downloaded.
+    exe = os.environ.get("PW_CHROMIUM") or next(iter(sorted(glob.glob(os.path.expanduser(
+        "~/.cache/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell")),
+        reverse=True)), None)
+    try:
+        b = p.chromium.launch()
+    except Exception:
+        b = p.chromium.launch(executable_path=exe)
     for width, height in ((390, 844), (1440, 900)):
         for theme in ("light", "dark"):
             ctx = b.new_context(viewport={"width": width, "height": height}, color_scheme=theme,
