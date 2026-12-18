@@ -4,7 +4,6 @@
 Desktop `omarchy-desktop`: `life-exercise-sync.timer` (10 min) → `life-exercise-sync.service`; `life-dashboard.service` serves page + media.
 Laptop `omarchy`: `life-youtube-likes.timer` (30 min) → `life-youtube-likes.service`; tracked in local-bootstrapping `97d25e6` (`LB_USER_UNITS`).
 Media: `/mnt/pi-hdd/life-dashboard/exercise-future/<id>.mp4` + `<id>.info.json` (source, pipeline, created) [+ `.transcript.txt`].
-
 **First run (the newest 5 likes, as the demonstration; older 25 likes marked seen unprocessed):**
 | id | title | verdict | file |
 |---|---|---|---|
@@ -14,14 +13,11 @@ Media: `/mnt/pi-hdd/life-dashboard/exercise-future/<id>.mp4` + `<id>.info.json` 
 | pPM90CBudZg | Fisherman Shows How To Escape Great White | skipped (shark encounter) | — |
 | 5aISmfuHYuw | average pop the balloon video | skipped (comedy) | — |
 Telegram path: a marked test row with `OwLD_KWG7Xw` (socks/balance mobility short) appended to a COPY of the bot inbox, collected → kept, 1.6 MB, one bot line sent (`notified=1`). His real inbox untouched; no second poller.
-
 **Proofs:** `curl /exercise` → 200, 11835 B, `<h1>Exercise · Future</h1>`; `curl /api/exercise?status=kept` → 4 kept, counts {kept 4, skipped 2};
 `curl -H 'Range: bytes=0-1023' /exercise/media/N1CaLhZdgnI` → `206 Partial Content`, `content-range: bytes 0-1023/7684386`;
 laptop journal: `LAN 200: {"new":[5 ids],"seen":[]}`; tests `tests/test_exercise.py` 10 passed, `tests/test_site_shell.py` 10 passed.
 Screenshots (PNG tEXt source/pipeline/created): `screenshot-{390,1440}-{light,dark}.png` here.
-
 **Spend:** loop `exercise-future`, 10 ledger lines, 6 ok, USD 0.074 this week (cap USD 5).
-
 **Not done / different from the brief:**
 - The desktop's claude login has ENDED (`loginEnded=time_limit`, "cannot be renewed"): needs him to run `claude auth login` on the desktop.
   Until then the Sonnet call runs on the laptop over ssh (`laptop-lan`, then `laptop` = Tailscale); while the laptop is away rows wait 30 min, no attempt spent. Each tick logs one USD-0 failed local line.
