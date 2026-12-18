@@ -189,6 +189,121 @@ async def day_timeline(days: int = Query(4, ge=1, le=31)) -> dict:
     return data
 
 
+# ── The second bar on /day: the stretches with no data (build 3, 2026-12-18) ──
+# His words (2026-12-18 15:1x IST): "there should be 2 bars from now on life dashboard, ... one less narrow bar which
+# just shows the times when the system had no data of my activity or location". One definition, served by the
+# five-minute planner (GET {PLANNER}/api/nodata, five-minute-planner docs/prompts/build-3.md Contract 2). This app only
+# asks it, server-side, and falls back to the camera's own timeline when it does not answer. /api/day never calls the
+# planner (the planner reads /api/day; a call back would loop).
+PLANNER = os.environ.get("PLANNER", "http://127.0.0.1:8110").rstrip("/")
+_NODATA_TTL = 60          # seconds
+_NODATA_TIMEOUT = 2       # seconds, the planner call
+_NODATA_MIN_MIN = 2       # spans shorter than this are dropped (minutes)
+# Camera-side "no data": the camera's state says it did not know, or a gap. The planner's definition also needs the
+# laptop and his taps; this fall-back has only the camera. `away` is NOT no data (the camera knew he left the room).
+_NODATA_CAMERA_STATES = ("unknown", "offline")
+_nodata_cache: dict[int, tuple[float, dict]] = {}
+
+
+def _fetch_planner_nodata(days: int) -> dict:
+    import json as _json
+    import urllib.request
+    req = urllib.request.Request(f"{PLANNER}/api/nodata?days={days}",
+                                 headers={"User-Agent": "LifeDashboard/1.0"})
+    with urllib.request.urlopen(req, timeout=_NODATA_TIMEOUT) as resp:
+        return _json.loads(resp.read())
+
+
+def _planner_nodata_ok(d) -> bool:
+    """The planner's answer is used only when its spans are well formed."""
+    if not isinstance(d, dict) or not isinstance(d.get("spans"), list):
+        return False
+    for s in d["spans"]:
+        if not isinstance(s, dict):
+            return False
+        a, b = s.get("start_t"), s.get("end_t")
+        if not isinstance(a, (int, float)) or not isinstance(b, (int, float)) or b < a:
+            return False
+    return True
+
+
+def nodata_from_timeline(timeline: dict, from_t: float, now_t: float,
+                         min_minutes: int = _NODATA_MIN_MIN) -> list[dict]:
+    """No-data spans from the camera's /timeline answer: segments whose state is unknown or offline, or flagged
+    `gap`, plus any minute inside [from_t, now_t] no segment covers. Merged when they touch, cut at now, none
+    shorter than `min_minutes`."""
+    from datetime import datetime as _dt
+    known: list[tuple[float, float]] = []      # covered by a segment (any state)
+    blind: list[tuple[float, float]] = []      # covered by an unknown / offline / gap segment
+    for s in timeline.get("segments") or []:
+        try:
+            a = _dt.fromisoformat(s["start"]).timestamp()
+            b = _dt.fromisoformat(s["end"]).timestamp()
+        except (KeyError, TypeError, ValueError):
+            continue
+        a, b = max(a, from_t), min(b, now_t)
+        if b <= a:
+            continue
+        known.append((a, b))
+        if s.get("gap") or s.get("state") in _NODATA_CAMERA_STATES:
+            blind.append((a, b))
+    # missing: the holes between covered stretches
+    t = from_t
+    for a, b in sorted(known):
+        if a > t:
+            blind.append((t, a))
+        t = max(t, b)
+    if t < now_t:
+        blind.append((t, now_t))
+    merged: list[list[float]] = []
+    for a, b in sorted(blind):
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    out = []
+    for a, b in merged:
+        if b - a >= min_minutes * 60:
+            out.append({"start_t": int(a), "end_t": int(b), "minutes": round((b - a) / 60)})
+    return out
+
+
+@app.get("/api/nodata")
+async def nodata(days: int = Query(4, ge=1, le=7)) -> dict:
+    """The stretches with no data on his activity or location, for today and the days-1 before it (local midnight
+    to midnight, today cut at now). From the planner when it answers within 2 s, else from the camera's timeline.
+    `from` says which. Cached 60 s."""
+    import asyncio
+    from datetime import datetime as _dt, timedelta as _td
+    cached = _nodata_cache.get(days)
+    if cached and time.time() - cached[0] < _NODATA_TTL:
+        return cached[1]
+    planner_error = None
+    try:
+        data = await asyncio.to_thread(_fetch_planner_nodata, days)
+        if not _planner_nodata_ok(data):
+            raise ValueError("planner answer has no well-formed spans")
+        data = {**data, "from": "planner"}
+        _nodata_cache[days] = (time.time(), data)
+        return data
+    except Exception as e:  # down, timeout, 4xx/5xx, bad JSON, bad shape: fall back
+        planner_error = str(e)[:200]
+    now = _dt.now().astimezone()
+    from_t = (now.replace(hour=0, minute=0, second=0, microsecond=0) - _td(days=days - 1)).timestamp()
+    now_t = now.timestamp()
+    day = await day_timeline(days)            # the same cached camera read /day already makes
+    base = {"now_t": int(now_t), "from_t": int(from_t), "to_t": int(now_t),
+            "tz": day.get("tz") or os.environ.get("TZ") or "Asia/Kolkata", "planner_error": planner_error}
+    if not day.get("online"):
+        # Neither source answered: nothing is drawn rather than a guess.
+        return {**base, "from": "none", "spans": [], "error": day.get("error"),
+                "line": "Neither the planner nor the camera answered."}
+    out = {**base, "from": "camera", "spans": nodata_from_timeline(day, from_t, now_t),
+           "line": "From the camera only: it did not know (blind or off) or has no record."}
+    _nodata_cache[days] = (time.time(), out)
+    return out
+
+
 _volume_cache: dict[tuple, tuple[float, dict]] = {}
 
 
