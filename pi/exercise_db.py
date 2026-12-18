@@ -3,7 +3,9 @@
 Status: pending -> kept | skipped | failed. Nothing is ever deleted; a second
 sighting of the same id from another source only adds that source.
 Sources: "telegram" (sent to the bot today), "like" (YouTube likes), "saved" (the backlog from his
-Telegram Saved Messages, no bot line), "test" (a lane's test row, hidden from the page).
+Telegram Saved Messages, no bot line), "test" (a lane's test row, hidden from the page),
+"like-backfill" (his older likes: status "queued", held for the Thursday-evening window; an id already
+in the db is left as it is).
 DB path: $EXERCISE_DB, default pi/exercise.db (gitignored by *.db).
 """
 from __future__ import annotations
@@ -46,7 +48,7 @@ MIGRATIONS = {
     "video_height": "INTEGER",      # short side of the downloaded file (720 for a 720x1280 short)
     "refreshed_at": "REAL",         # when refresh() last re-fetched captions / a better file
 }
-SOURCES = ("telegram", "like", "saved", "test")
+SOURCES = ("telegram", "like", "saved", "test", "like-backfill")
 # Today's shares (bot, likes, tests) before the backlog; the backlog newest shared first.
 TODAY = "(sources LIKE '%\"telegram\"%' OR sources LIKE '%\"like\"%' OR sources LIKE '%\"test\"%')"
 DUE_ORDER = f"CASE WHEN {TODAY} THEN 0 ELSE 1 END, CASE WHEN {TODAY} THEN first_seen ELSE -COALESCE(shared_at, first_seen) END, id"
@@ -71,7 +73,8 @@ def connect(path: Path | str | None = None) -> sqlite3.Connection:
     return conn
 
 
-REF_COLUMN = {"telegram": "tg_message_id", "like": "like_position", "saved": "saved_message_id", "test": None}
+REF_COLUMN = {"telegram": "tg_message_id", "like": "like_position", "saved": "saved_message_id", "test": None,
+              "like-backfill": "like_position"}
 
 
 def add_candidate(conn, vid: str, source: str, *, ref: int | None = None, title=None,
@@ -82,10 +85,13 @@ def add_candidate(conn, vid: str, source: str, *, ref: int | None = None, title=
     now = now or time.time()
     refcol = REF_COLUMN[source]
     row = conn.execute("SELECT sources, title, channel, duration_s, shared_at FROM videos WHERE id=?", (vid,)).fetchone()
+    if row is not None and source == "like-backfill":
+        return "seen"                       # already known from another source: left exactly as it is
     if row is None:
         cols = {"id": vid, "url": f"https://www.youtube.com/watch?v={vid}", "sources": json.dumps([source]),
                 "first_source": source, "first_seen": now, "title": title, "channel": channel,
-                "duration_s": _int(duration_s), "shared_at": shared_at, "created_at": now, "updated_at": now}
+                "duration_s": _int(duration_s), "shared_at": shared_at, "created_at": now, "updated_at": now,
+                "status": "queued" if source == "like-backfill" else "pending"}
         if refcol:
             cols[refcol] = ref
         conn.execute(f"INSERT INTO videos ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
@@ -120,6 +126,7 @@ def update(conn, vid: str, **kw) -> None:
 
 
 def due(conn, limit: int = 5, now: float | None = None) -> list[sqlite3.Row]:
+    """Pending rows (never `queued` ones), today's shares first, then the Saved Messages backlog."""
     now = now or time.time()
     return conn.execute(f"SELECT * FROM videos WHERE status='pending' AND next_try<=? "
                         f"ORDER BY {DUE_ORDER} LIMIT ?", (now, limit)).fetchall()
@@ -127,6 +134,20 @@ def due(conn, limit: int = 5, now: float | None = None) -> list[sqlite3.Row]:
 
 def pending_count(conn) -> int:
     return conn.execute("SELECT COUNT(*) FROM videos WHERE status='pending'").fetchone()[0]
+
+
+def queued_count(conn, due_only: bool = False, now: float | None = None) -> int:
+    if due_only:
+        return conn.execute("SELECT COUNT(*) FROM videos WHERE status='queued' AND next_try<=?",
+                            (now or time.time(),)).fetchone()[0]
+    return conn.execute("SELECT COUNT(*) FROM videos WHERE status='queued'").fetchone()[0]
+
+
+def due_queued(conn, limit: int, now: float | None = None) -> list[sqlite3.Row]:
+    """Held backfill rows, newest like first (position 0 = his newest like)."""
+    return conn.execute("SELECT * FROM videos WHERE status='queued' AND next_try<=? "
+                        "ORDER BY COALESCE(like_position, 1e9), first_seen, id LIMIT ?",
+                        (now or time.time(), limit)).fetchall()
 
 
 def get(conn, vid: str):
@@ -156,6 +177,8 @@ def listing(conn, status: str | None = None, include_test: bool = False) -> dict
     if status:
         where.append("status=?")
         args.append(status)
+    else:
+        where.append("status != 'queued'")      # thousands of held backfill rows: ask with status=queued
     if not include_test:
         where.append(f"NOT ({TEST_ONLY})")
     w = (" WHERE " + " AND ".join(where)) if where else ""

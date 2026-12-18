@@ -264,3 +264,99 @@ def test_download_keeps_nothing_half_written(env, monkeypatch):
     path, side = ep.download("AAAAAAAAAAA", info)          # first try unplayable -> dropped; second good
     assert side == 720 and path.read_bytes() == b"good 720p"
     assert not (media / ".partial" / "AAAAAAAAAAA").exists()
+
+
+# ---------- round 3: the Thursday-evening backfill window ----------
+import datetime as _dt  # noqa: E402
+
+
+def _ist(y, mo, d, h, mi):
+    return _dt.datetime(y, mo, d, h, mi, tzinfo=ep.IST).timestamp()
+
+
+def test_window_edges_and_cap_switch():
+    # 2026-12-24 is a Thursday, 2026-12-25 a Friday
+    assert not ep.in_window(_ist(2026, 12, 24, 17, 59)) and ep.in_window(_ist(2026, 12, 24, 18, 0))
+    assert ep.in_window(_ist(2026, 12, 25, 10, 29)) and not ep.in_window(_ist(2026, 12, 25, 10, 30))
+    assert not ep.in_window(_ist(2026, 12, 23, 23, 0)) and ep.in_window(_ist(2026, 12, 25, 2, 0))
+    assert ep.loop_cap(_ist(2026, 12, 24, 17, 59)) == 20 and ep.loop_cap(_ist(2026, 12, 24, 18, 0)) == 50
+    assert ep.loop_cap(_ist(2026, 12, 25, 10, 30)) == 20
+    s, e = ep.window_bounds(_ist(2026, 12, 18, 15, 0))           # a Friday afternoon -> next Thursday
+    assert (s, e) == (_ist(2026, 12, 24, 18, 0), _ist(2026, 12, 25, 10, 30))
+    assert ep.window_bounds(_ist(2026, 12, 25, 9, 0)) == (s, e)  # inside it -> the current one
+    assert ep.window_bounds(_ist(2026, 12, 25, 10, 30))[0] == _ist(2026, 12, 31, 18, 0)
+
+
+def _queue(conn, n):
+    for i in range(n):
+        assert exercise_db.add_candidate(conn, f"BACKFILL{i:03d}", "like-backfill", ref=i) == "new"
+
+
+def test_backfill_rows_are_held_and_known_ids_untouched(env):
+    conn = exercise_db.connect()
+    exercise_db.add_candidate(conn, "N1CaLhZdgnI", "like", ref=0)
+    exercise_db.update(conn, "N1CaLhZdgnI", status="kept")
+    assert exercise_db.add_candidate(conn, "N1CaLhZdgnI", "like-backfill", ref=7) == "seen"
+    r = exercise_db.get(conn, "N1CaLhZdgnI")
+    assert json.loads(r["sources"]) == ["like"] and r["like_position"] == 0 and r["status"] == "kept"
+    _queue(conn, 3)
+    assert exercise_db.get(conn, "BACKFILL000")["status"] == "queued"
+    assert exercise_db.due(conn, 50) == []                       # normal ticks never take them
+    assert exercise_db.listing(conn)["videos"][0]["id"] == "N1CaLhZdgnI"
+    assert exercise_db.listing(conn)["counts"]["queued"] == 3
+
+
+def test_window_outside_touches_nothing(env, monkeypatch):
+    conn = exercise_db.connect()
+    _queue(conn, 3)
+    monkeypatch.setattr(ep, "process_one", lambda c, row: pytest.fail("must not process outside the window"))
+    assert ep.run_window(conn, now=lambda: _ist(2026, 12, 24, 17, 59), sleep=lambda s: None, lock=False)["ran"] is False
+    assert exercise_db.queued_count(conn) == 3
+
+
+def test_window_order_cap_resume_and_one_line(env, monkeypatch):
+    conn = exercise_db.connect()
+    _queue(conn, 4)
+    exercise_db.add_candidate(conn, "TODAYLIKE00", "like", ref=0)
+    clock = {"t": _ist(2026, 12, 25, 10, 0)}
+    order, sent = [], []
+
+    def fake_process_one(c, row):
+        order.append(row["id"])
+        exercise_db.update(c, row["id"], status="skipped", judged=1)
+        clock["t"] += 600                                        # 10 min per video
+        return "skipped"
+    monkeypatch.setattr(ep, "process_one", fake_process_one)
+    monkeypatch.setattr(ep, "tg_send", lambda text: sent.append(text) or True)
+    monkeypatch.setattr(ep, "notify", lambda c, vid: None)
+    now = lambda: clock["t"]                                     # noqa: E731
+    res = ep.run_window(conn, now=now, sleep=lambda s: None, lock=False)
+    # 10:00 -> today's like, 10:10 BACKFILL000, 10:20 BACKFILL001, 10:30 = window end
+    assert order == ["TODAYLIKE00", "BACKFILL000", "BACKFILL001"]
+    assert res["stop"] == "window end" and res["queued_left"] == 2
+    assert len(sent) == 1 and "2 still queued" in sent[0] and "?" not in sent[0]
+    clock["t"] = _ist(2026, 12, 26, 12, 0)                       # Saturday: untouched
+    assert ep.run_window(conn, now=now, sleep=lambda s: None, lock=False)["ran"] is False
+    clock["t"] = _ist(2026, 12, 31, 18, 0)                       # next Thursday: resumes, then queue empty
+    res = ep.run_window(conn, now=now, sleep=lambda s: None, lock=False)
+    assert order[3:] == ["BACKFILL002", "BACKFILL003"] and res["stop"] == "queue empty"
+
+
+def test_window_cap_is_50_inside(env, monkeypatch):
+    conn = exercise_db.connect()
+    _queue(conn, 2)
+    t = _ist(2026, 12, 24, 20, 0)
+    ep.LEDGER.write_text(json.dumps({"ts": t - 3600, "loop": "exercise-future", "usd": 30.0}) + "\n")
+    assert ep.may_spend(t)[0] is True                            # 30 < 50 inside the window
+    assert ep.may_spend(t - 3 * 3600)[0] is False                # 30 >= 20 at 17:00, outside it
+    ep.LEDGER.write_text(json.dumps({"ts": t - 3600, "loop": "exercise-future", "usd": 50.0}) + "\n")
+    monkeypatch.setattr(ep, "process_one", lambda c, row: pytest.fail("must stop at the cap"))
+    res = ep.run_window(conn, now=lambda: t, sleep=lambda s: None, lock=False)
+    assert "cap reached" in res["stop"] and res["queued_left"] == 2
+
+
+def test_window_dry_run_prints_counts_only(env):
+    conn = exercise_db.connect()
+    _queue(conn, 5)
+    out = ep.window_dry_run(conn, now=_ist(2026, 12, 18, 15, 0))
+    assert "Thu 24 Dec 2026 18:00" in out and "queued (like-backfill): 5" in out and "usable USD 50.00" in out

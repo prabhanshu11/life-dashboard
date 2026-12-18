@@ -174,13 +174,43 @@ def ledger_week(now: float | None = None) -> tuple[float, float]:
     return total, mine
 
 
-def may_spend() -> tuple[bool, str]:
-    total, mine = ledger_week()
+# ---------- the backfill window (his 2026-12-18: "schedule backfilring to be done on thrusday evening, as
+# friday 1030 hrs is wehn the limit resets") ----------
+WINDOW_START = (3, 18, 0)     # Thursday 18:00 IST
+WINDOW_END = (4, 10, 30)      # Friday 10:30 IST: 5 min before the 10:35 reset, so no call straddles it
+WINDOW_LOOP_CAP_USD = float(os.environ.get("EXERCISE_WINDOW_CAP_USD", "50"))   # his per-loop cap
+
+
+def in_window(now: float | None = None) -> bool:
+    t = dt.datetime.fromtimestamp(now or time.time(), IST)
+    hm = (t.hour, t.minute)
+    return ((t.weekday() == WINDOW_START[0] and hm >= WINDOW_START[1:]) or
+            (t.weekday() == WINDOW_END[0] and hm < WINDOW_END[1:]))
+
+
+def window_bounds(now: float | None = None) -> tuple[float, float]:
+    """(start, end) of the window containing now, else of the next one."""
+    t = dt.datetime.fromtimestamp(now or time.time(), IST)
+    start = (t - dt.timedelta(days=(t.weekday() - 3) % 7)).replace(hour=18, minute=0, second=0, microsecond=0)
+    end = start + dt.timedelta(days=1, hours=-7, minutes=-30)        # Fri 10:30
+    if t >= end:
+        start += dt.timedelta(days=7)
+        end += dt.timedelta(days=7)
+    return start.timestamp(), end.timestamp()
+
+
+def loop_cap(now: float | None = None) -> float:
+    return WINDOW_LOOP_CAP_USD if in_window(now) else LOOP_CAP_USD
+
+
+def may_spend(now: float | None = None) -> tuple[bool, str]:
+    total, mine = ledger_week(now)
+    cap = loop_cap(now)
     if total >= OVERALL_CAP_USD:
         return False, f"overall weekly cap reached (USD {total:.2f} >= {OVERALL_CAP_USD:.0f})"
-    if mine >= LOOP_CAP_USD:
-        return False, f"{LOOP} weekly cap reached (USD {mine:.2f} >= {LOOP_CAP_USD:.0f})"
-    return True, f"week so far: overall USD {total:.2f}, {LOOP} USD {mine:.2f}"
+    if mine >= cap:
+        return False, f"{LOOP} weekly cap reached (USD {mine:.2f} >= {cap:.0f})"
+    return True, f"week so far: overall USD {total:.2f}, {LOOP} USD {mine:.2f} (cap {cap:.0f})"
 
 
 def ledger_add(usd: float, model: str, ok: bool, what: str) -> None:
@@ -530,13 +560,17 @@ def refresh_one(conn, row) -> str:
     return "refreshed"
 
 
-def process(conn, limit: int | None = None, refresh: int = REFRESH_PER_TICK) -> dict:
+def process(conn, limit: int | None = None, refresh: int = REFRESH_PER_TICK, rows=None,
+            keep_going=lambda: True) -> dict:
     res = {}
     _dead_hosts.clear()
-    if limit is None:
-        limit = BACKLOG_PER_TICK if exercise_db.pending_count(conn) > BACKLOG_AT else PER_TICK
-    rows = exercise_db.due(conn, limit)
+    if rows is None:
+        if limit is None:
+            limit = BACKLOG_PER_TICK if exercise_db.pending_count(conn) > BACKLOG_AT else PER_TICK
+        rows = exercise_db.due(conn, limit)
     for i, row in enumerate(rows):
+        if not keep_going():
+            break
         if i:
             time.sleep(GAP_S)
         try:
@@ -569,6 +603,114 @@ def process(conn, limit: int | None = None, refresh: int = REFRESH_PER_TICK) -> 
     return res
 
 
+def _take_lock(block: bool):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock = open(STATE_DIR / "exercise-sync.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if block else fcntl.LOCK_NB))
+    except BlockingIOError:
+        lock.close()
+        return None
+    return lock
+
+
+def run_window(conn, now=time.time, sleep=time.sleep, lock=True) -> dict:
+    """The Thursday-evening backfill. Inside the window only: today's rows first (process()), then held
+    `queued` rows newest like first, paced, until Fri 10:30 IST, the cap (USD 50 loop / 300 overall,
+    read from the ledger before every call), or an empty queue. One bot line when it closes."""
+    if not in_window(now()):
+        s0, e0 = window_bounds(now())
+        log(f"window: outside it (next {dt.datetime.fromtimestamp(s0, IST):%a %d %b %H:%M} IST); queued rows untouched")
+        return {"ran": False}
+    start, end = window_bounds(now())
+    queued0 = exercise_db.queued_count(conn)
+    if not queued0:
+        log("window: nothing queued; nothing to do")
+        return {"ran": False, "queued": 0}
+    usd0 = ledger_week(now())[1]
+    tally = {"judged": 0, "kept": 0, "skipped": 0, "failed": 0, "errors": 0}
+    stop = ""
+    keep_going = lambda: in_window(now()) and now() < end   # noqa: E731
+    while not stop:
+        if not keep_going():
+            stop = "window end"
+            break
+        ok, why = may_spend(now())
+        if not ok:
+            stop = why
+            break
+        lk = _take_lock(block=True) if lock else None
+        try:
+            today = exercise_db.due(conn, BACKLOG_PER_TICK, now=now())
+            rows = today or exercise_db.due_queued(conn, BACKLOG_PER_TICK, now=now())
+            if not rows:
+                if not exercise_db.queued_count(conn):
+                    stop = "queue empty"
+                    break
+                nxt = conn.execute("SELECT MIN(next_try) FROM videos WHERE status='queued'").fetchone()[0] or 0
+                wait = max(60, min(nxt - now(), 600, end - now()))
+            else:
+                res = process(conn, rows=rows, refresh=0, keep_going=keep_going)
+                for vid, r in res.items():
+                    if r.startswith("cap:"):
+                        stop = r[4:]
+                        continue
+                    if r in ("kept", "skipped"):
+                        tally["judged"] += 1
+                        tally[r] += 1
+                    elif exercise_db.get(conn, vid)["status"] == "failed":
+                        tally["failed"] += 1
+                    else:
+                        tally["errors"] += 1
+                wait = GAP_S
+        finally:
+            if lk:
+                lk.close()
+        if not stop:
+            sleep(max(0, min(wait, end - now())))
+    spent = ledger_week(now())[1] - usd0
+    left = exercise_db.queued_count(conn)
+    line = (f"Exercise · Future backlog window closed ({stop}): {tally['judged']} judged, {tally['kept']} kept, "
+            f"{tally['skipped']} skipped, {tally['failed']} failed, USD {spent:.2f} this window, {left} still queued.")
+    log(line)
+    tg_send(line)
+    return {"ran": True, "stop": stop, "usd": spent, "queued_left": left, **tally}
+
+
+def window_dry_run(conn, now: float | None = None) -> str:
+    """What the next (or current) window would take and the budget it would have. No Claude, no YouTube."""
+    now = now or time.time()
+    start, end = window_bounds(now)
+    ref = max(now, start)
+    total, mine = ledger_week(ref) if week_start(ref) <= now else (0.0, 0.0)
+    budget = max(0.0, min(WINDOW_LOOP_CAP_USD - mine, OVERALL_CAP_USD - total))
+    calls = []
+    try:
+        for ln in LEDGER.read_text().splitlines():
+            r = json.loads(ln)
+            if r.get("loop") == LOOP and r.get("ok") and float(r.get("usd") or 0) > 0:
+                calls.append(float(r["usd"]))
+    except (OSError, ValueError):
+        pass
+    per = sum(calls) / len(calls) if calls else 0.03
+    per_video_s = 90.0
+    hours = (end - max(now, start)) / 3600
+    by_money = int(budget / per) if per else 0
+    by_time = int(hours * 3600 / per_video_s)
+    queued = exercise_db.queued_count(conn)
+    first = [r["id"] for r in exercise_db.due_queued(conn, 3, now=start)]
+    return "\n".join([
+        f"window: {dt.datetime.fromtimestamp(start, IST):%a %d %b %Y %H:%M} -> "
+        f"{dt.datetime.fromtimestamp(end, IST):%a %d %b %H:%M} IST ({'NOW' if in_window(now) else 'next'}), {hours:.1f} h",
+        f"ahead of the backlog: {exercise_db.pending_count(conn)} pending (telegram/like/saved)",
+        f"queued (like-backfill): {queued}; first ids: {', '.join(first)}",
+        f"budget: loop cap {WINDOW_LOOP_CAP_USD:.0f} - spent this week {mine:.2f} = {WINDOW_LOOP_CAP_USD - mine:.2f}; "
+        f"overall {OVERALL_CAP_USD:.0f} - {total:.2f}; usable USD {budget:.2f}",
+        f"USD per call (mean of {len(calls)} ok calls): {per:.4f} -> about {by_money} videos by money, "
+        f"{by_time} by time ({per_video_s:.0f} s per video) -> would take about {min(by_money, by_time, queued)}",
+    ])
+
+
 def mark_test(conn, vid: str) -> None:
     """A lane's test row: source becomes "test" (hidden from the page by default). Nothing deleted."""
     row = exercise_db.get(conn, vid)
@@ -587,12 +729,17 @@ def main(argv=None) -> int:
     ap.add_argument("--refresh", type=int, default=REFRESH_PER_TICK,
                     help="max older rows to re-fetch (captions / better file) when nothing is pending")
     ap.add_argument("--mark-test", action="append", default=[], metavar="ID", help="mark a row as a test row")
+    ap.add_argument("--window", action="store_true", help="run the Thursday-evening backfill window (if inside it)")
+    ap.add_argument("--window-dry-run", action="store_true", help="print what the next window would take; no calls")
     a = ap.parse_args(argv)
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    lock = open(STATE_DIR / "exercise-sync.lock", "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+    if a.window_dry_run:
+        print(window_dry_run(exercise_db.connect()))
+        return 0
+    if a.window:
+        run_window(exercise_db.connect())
+        return 0
+    lock = _take_lock(block=False)
+    if lock is None:
         log("another tick is running; exiting")
         return 0
     conn = exercise_db.connect()

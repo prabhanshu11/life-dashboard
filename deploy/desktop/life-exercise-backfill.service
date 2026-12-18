@@ -1,0 +1,19 @@
+# Exercise · Future: the Thursday-evening backfill window for his OLDER YouTube likes
+# (his 2026-12-18: "schedule backfilring to be done on thrusday evening, as friday 1030 hrs is wehn the
+# limit resets"). Thu 18:00 -> Fri 10:30 IST: today's rows first, then the held `queued` rows newest like
+# first, 20 s between YouTube requests; loop cap USD 50 inside the window (20 outside), overall 300, read
+# from ~/.local/share/agent-loops/spend.jsonl before every call. Outside the window it exits at once.
+# One bot line when the window closes. Dry run: .venv/bin/python pi/exercise_pipeline.py --window-dry-run
+[Unit]
+Description=Life Dashboard Exercise · Future backfill window (Thu 18:00 -> Fri 10:30 IST)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+WorkingDirectory=/home/prabhanshu/Programs/life-dashboard
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=/home/prabhanshu/.local/bin:/usr/local/bin:/usr/bin
+ExecStart=/home/prabhanshu/Programs/life-dashboard/.venv/bin/python /home/prabhanshu/Programs/life-dashboard/pi/exercise_pipeline.py --window
+Nice=10
+RuntimeMaxSec=17h

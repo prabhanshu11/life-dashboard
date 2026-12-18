@@ -58,8 +58,8 @@ class CandidateBatch(BaseModel):
 
 @router.get("/api/exercise")
 def exercise_list(status: Optional[str] = None, include_test: bool = False) -> dict:
-    if status and status not in ("pending", "kept", "skipped", "failed"):
-        raise HTTPException(400, "status must be pending, kept, skipped or failed")
+    if status and status not in ("pending", "kept", "skipped", "failed", "queued"):
+        raise HTTPException(400, "status must be pending, kept, skipped, failed or queued")
     conn = exercise_db.connect()
     try:
         out = exercise_db.listing(conn, status, include_test=include_test)
@@ -71,15 +71,15 @@ def exercise_list(status: Optional[str] = None, include_test: bool = False) -> d
 
 @router.post("/api/exercise/candidates")
 def exercise_candidates(batch: CandidateBatch) -> dict:
-    if batch.source not in ("telegram", "like", "saved"):
-        raise HTTPException(400, "source must be telegram, like or saved")
+    if batch.source not in ("telegram", "like", "saved", "like-backfill"):
+        raise HTTPException(400, "source must be telegram, like, saved or like-backfill")
     conn = exercise_db.connect()
     new, seen = [], []
     try:
         for i, v in enumerate(batch.videos):
             if not ID_RE.match(v.id):
                 raise HTTPException(400, f"bad video id {v.id!r}")
-            if batch.source == "like":
+            if batch.source in ("like", "like-backfill"):
                 ref = v.position if v.position is not None else i
             else:
                 ref = v.message_id

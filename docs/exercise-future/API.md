@@ -4,7 +4,8 @@ Field names and meaning only. Stable for the page; a design lane may reshape the
 
 ## GET /api/exercise
 
-Query: `status` = `pending` | `kept` | `skipped` | `failed` (optional; all when absent);
+Query: `status` = `pending` | `kept` | `skipped` | `failed` | `queued` (optional; when absent: every status
+except `queued`, the thousands of held backfill rows);
 `include_test=1` also returns rows whose only source is `test` (hidden by default).
 
 Answer: `{"videos": [...], "counts": {status: n}, "categories": [category of kept rows, sorted]}`.
@@ -14,12 +15,12 @@ Answer: `{"videos": [...], "counts": {status: n}, "categories": [category of kep
 |---|---|
 | `id` | YouTube video id (11 characters) |
 | `url` | `https://www.youtube.com/watch?v=<id>` |
-| `sources` | list, in order of first sighting: `telegram` (sent to the bot), `like` (YouTube like), `saved` (from his Telegram Saved Messages backlog), `test` (a lane's test row) |
+| `sources` | list, in order of first sighting: `telegram` (sent to the bot), `like` (YouTube like), `saved` (from his Telegram Saved Messages backlog), `test` (a lane's test row), `like-backfill` (an older like, held for the Thursday window) |
 | `first_source`, `first_seen` | the first source and when the pipeline first saw the id (epoch seconds) |
 | `shared_at` | when he shared it (Saved Messages), epoch seconds, else null |
-| `tg_message_id`, `like_position`, `saved_message_id` | where it came from in each source (bot message id, position in the likes list, Saved Messages message id) |
+| `tg_message_id`, `like_position`, `saved_message_id` | where it came from in each source (bot message id, position in the likes list with 0 = newest, Saved Messages message id) |
 | `title`, `channel`, `duration_s` | from YouTube |
-| `status` | `pending` (not judged/downloaded yet), `kept`, `skipped`, `failed` (gave up after 5 attempts) |
+| `status` | `pending` (not judged/downloaded yet), `queued` (older like held for the Thu 18:00 -> Fri 10:30 IST window), `kept`, `skipped`, `failed` (gave up after 5 attempts) |
 | `judged`, `keep` | 1 once the Sonnet verdict is stored; the verdict (1 keep, 0 skip) |
 | `category` | short lowercase label (for skips: what it is) |
 | `reason` | one sentence: why kept or skipped |
@@ -37,6 +38,6 @@ Answer: `{"videos": [...], "counts": {status: n}, "categories": [category of kep
 Thumbnails: `https://i.ytimg.com/vi/<id>/hqdefault.jpg` (not stored by us).
 
 ## Other endpoints
-- `POST /api/exercise/candidates` `{source: like|telegram|saved, videos: [{id, title?, channel?, duration?, position?, shared_at? (epoch or ISO 8601), message_id?}]}` → `{"new": [ids], "seen": [ids]}`. Idempotent; a second source only adds itself to `sources`.
+- `POST /api/exercise/candidates` `{source: like|telegram|saved|like-backfill, videos: [{id, title?, channel?, duration?, position?, shared_at? (epoch or ISO 8601), message_id?}]}` → `{"new": [ids], "seen": [ids]}`. Idempotent; a second source only adds itself to `sources`.
 - `POST /api/exercise/process` → starts one pipeline tick (`life-exercise-sync.service`).
 - `GET /exercise/media/<id>` → the mp4, Range supported.

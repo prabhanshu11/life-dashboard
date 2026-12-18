@@ -1,0 +1,13 @@
+# Thursday 18:00 in Asia/Kolkata whatever the machine clock's zone is (the desktop runs IST; checked
+# 2026-12-18 with timedatectl and `systemd-analyze calendar`). OnBootSec: after a reboot inside the
+# window the run resumes (outside it the service exits at once).
+[Unit]
+Description=Start the Exercise · Future backfill window every Thursday 18:00 IST
+
+[Timer]
+OnCalendar=Thu *-*-* 18:00:00 Asia/Kolkata
+OnBootSec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
