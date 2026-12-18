@@ -34,6 +34,10 @@ Answer: `{"videos": [...], "counts": {status: n}, "categories": [category of kep
 | `notified` | 1 when the one bot line was sent (only `telegram` rows get one) |
 | `refreshed_at` | when captions / a better file were last re-fetched for an older row |
 | `created_at`, `updated_at`, `done_at` | row times (epoch seconds) |
+| `tags` | object: facet key -> list of slugs from the run-time vocabulary file; null until tagged |
+| `tags_version` | the vocabulary `version` the tags were made with (a different version = due for `--retag`) |
+| `tagged_at` | when the tags were stored (epoch seconds) |
+| `tag_tries`, `tag_next` | failed tag calls so far (null = 0); earliest next tag try (epoch, null = now) |
 
 Thumbnails: `https://i.ytimg.com/vi/<id>/hqdefault.jpg` (not stored by us).
 
@@ -41,3 +45,13 @@ Thumbnails: `https://i.ytimg.com/vi/<id>/hqdefault.jpg` (not stored by us).
 - `POST /api/exercise/candidates` `{source: like|telegram|saved|like-backfill, videos: [{id, title?, channel?, duration?, position?, shared_at? (epoch or ISO 8601), message_id?}]}` → `{"new": [ids], "seen": [ids]}`. Idempotent; a second source only adds itself to `sources`.
 - `POST /api/exercise/process` → starts one pipeline tick (`life-exercise-sync.service`).
 - `GET /exercise/media/<id>` → the mp4, Range supported.
+- `GET /api/exercise/shape` → `{"vocab": {...} | null, "state": {...}}`. `vocab` is the run-time vocabulary file
+  (outside the repo, `$EXERCISE_VOCAB`) as the page should draw it: `version`, `facets: [{key, label, lens?,
+  stateful?, max?, states?, items: [{slug, label, ...}], ...}]`, any other keys passed through untouched; the
+  tagger-only `context` and every `hint` are removed. `null` when there is no vocabulary file (the page then
+  shows the plain list). `state` = `{facet key: {slug: {"value": "on"|"off", "set_at": epoch}}}`: the current
+  state of the items of `stateful` facets; a pair absent from it is at its default.
+- `POST /api/exercise/state` `{facet, slug, value: "on"|"off"|null}` → `{"state": {...}}` (same shape as above).
+  `null` = back to the default. 400 when there is no vocabulary, the facet is unknown or not `stateful`, the slug
+  is not an item of that facet, or the value is anything else. Every change is appended to a history table;
+  nothing is updated or deleted.

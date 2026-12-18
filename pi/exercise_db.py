@@ -40,6 +40,14 @@ CREATE TABLE IF NOT EXISTS videos (
     created_at REAL NOT NULL, updated_at REAL NOT NULL, done_at REAL
 );
 CREATE INDEX IF NOT EXISTS videos_status ON videos(status, first_seen);
+-- Append-only (nothing updated or deleted): the latest row per (facet, slug) wins; value NULL = default.
+CREATE TABLE IF NOT EXISTS shape_state (
+    n INTEGER PRIMARY KEY AUTOINCREMENT,
+    facet TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    value TEXT,
+    set_at REAL NOT NULL
+);
 """
 # Added in round 2 (2026-12-18): ALTER TABLE on an existing db, nothing rewritten.
 MIGRATIONS = {
@@ -47,6 +55,12 @@ MIGRATIONS = {
     "saved_message_id": "INTEGER",  # its message id in Saved Messages
     "video_height": "INTEGER",      # short side of the downloaded file (720 for a 720x1280 short)
     "refreshed_at": "REAL",         # when refresh() last re-fetched captions / a better file
+    # shape (exercise_shape.py): tags against the run-time vocabulary file
+    "tags": "TEXT",                 # JSON object: facet key -> list of slugs; NULL until tagged
+    "tags_version": "TEXT",         # the vocabulary version the tags were made with
+    "tagged_at": "REAL",
+    "tag_tries": "INTEGER",         # failed tag calls (NULL = 0)
+    "tag_next": "REAL",             # earliest next tag try (NULL = 0)
 }
 SOURCES = ("telegram", "like", "saved", "test", "like-backfill")
 # Today's shares (bot, likes, tests) before the backlog; the backlog newest shared first.
@@ -57,7 +71,7 @@ FIELDS = {"title", "channel", "duration_s", "description", "status", "judged", "
           "category", "reason", "summary", "key_points", "equipment", "judged_from",
           "video_path", "video_bytes", "transcript_path", "error", "attempts", "next_try",
           "notified", "done_at", "shared_at", "saved_message_id", "video_height", "refreshed_at",
-          "sources", "first_source"}
+          "sources", "first_source", "tags", "tags_version", "tagged_at", "tag_tries", "tag_next"}
 
 
 def connect(path: Path | str | None = None) -> sqlite3.Connection:
@@ -165,11 +179,42 @@ def as_dict(row) -> dict:
             d[k] = json.loads(d[k]) if d.get(k) else []
         except ValueError:
             d[k] = [d[k]]
+    try:
+        t = json.loads(d["tags"]) if d.get("tags") else None
+        d["tags"] = t if isinstance(t, dict) else None
+    except ValueError:
+        d["tags"] = None
     d.pop("description", None)
     d["has_video"] = bool(d.get("video_path"))
     d.pop("video_path", None)
     d.pop("transcript_path", None)
     return d
+
+
+def need_tags(conn, limit: int, now: float | None = None) -> list[sqlite3.Row]:
+    """Kept rows never tagged, due (tag_next) and not given up (< MAX_ATTEMPTS tries), newest done first."""
+    return conn.execute("SELECT * FROM videos WHERE status='kept' AND tags IS NULL AND COALESCE(tag_next,0)<=? "
+                        "AND COALESCE(tag_tries,0)<? ORDER BY COALESCE(done_at,0) DESC, id LIMIT ?",
+                        (now or time.time(), MAX_ATTEMPTS, limit)).fetchall()
+
+
+def set_state(conn, facet: str, slug: str, value: str | None, now: float | None = None) -> None:
+    """Append one state row ("on" | "off" | None = back to the default). Never updates or deletes."""
+    if value not in ("on", "off", None):
+        raise ValueError(f"bad state value {value!r}")
+    conn.execute("INSERT INTO shape_state (facet, slug, value, set_at) VALUES (?,?,?,?)",
+                 (facet, slug, value, now or time.time()))
+    conn.commit()
+
+
+def current_state(conn) -> dict:
+    """{facet: {slug: {"value": v, "set_at": t}}}: the latest row per pair; a latest NULL drops the pair."""
+    out: dict = {}
+    for r in conn.execute("SELECT s.facet, s.slug, s.value, s.set_at FROM shape_state s JOIN "
+                          "(SELECT MAX(n) n FROM shape_state GROUP BY facet, slug) m ON s.n = m.n ORDER BY s.n"):
+        if r["value"] is not None:
+            out.setdefault(r["facet"], {})[r["slug"]] = {"value": r["value"], "set_at": r["set_at"]}
+    return out
 
 
 TEST_ONLY = "sources = '[\"test\"]'"

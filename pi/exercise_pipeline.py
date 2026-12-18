@@ -9,7 +9,12 @@
   3. Telegram-sourced videos get ONE line back on @ship_computer_bot (sendMessage only,
      never getUpdates).
 
+  4. Shape: each kept video gets ONE more Sonnet call that tags it against the run-time vocabulary
+     file (exercise_shape.py; prompt in pi/exercise_tag_prompt.md); a tick also catches up older
+     untagged kept rows. No vocabulary file = no tag calls at all.
+
 Run:  .venv/bin/python -m pi.exercise_pipeline [--fake URL] [--no-process] [--no-collect]
+      [--tag-all | --retag [--all]]
 Spend: every claude call -> ~/.local/share/agent-loops/spend.jsonl, loop "exercise-future";
 own cap USD 5/week, overall cap 300, week from Friday 10:35 IST.
 """
@@ -31,6 +36,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import exercise_db  # noqa: E402
+import exercise_shape  # noqa: E402
 
 HOME = Path.home()
 PIPELINE = "life-dashboard/pi/exercise_pipeline.py"
@@ -47,6 +53,7 @@ MEDIA_DIR = Path(os.environ.get("EXERCISE_MEDIA_DIR", str(MOUNT / "life-dashboar
 CLAUDE = os.environ.get("EXERCISE_CLAUDE", str(HOME / ".local/bin/claude"))
 TG_CONFIG = HOME / ".config/telegram-send/config"
 PROMPT_FILE = Path(__file__).parent / "exercise_prompt.md"
+TAG_PROMPT_FILE = Path(__file__).parent / "exercise_tag_prompt.md"
 YTDLP_PLAIN = ["/usr/bin/uvx", "--from", "yt-dlp[default]", "yt-dlp", "--js-runtimes", "node", "--no-progress"]
 # Anonymous access (no cookies, no account): the bgutil PO-token provider in script mode, run by node.
 # Built once on the desktop: ~/.local/share/bgutil-ytdlp-pot-provider (tag 2.0.2, server: npm ci && npx tsc).
@@ -74,6 +81,8 @@ GAP_S = float(os.environ.get("EXERCISE_GAP_S", "20"))   # pause between YouTube 
 TRANSCRIPT_CAP = 12000         # characters of transcript sent to Sonnet (about 3k tokens)
 DESCRIPTION_CAP = 2500
 CAPTION_WAITS = 2              # attempts spent waiting for blocked captions before judging without them
+TAG_PER_TICK = 10             # catch-up: older untagged kept rows per tick
+TAG_GAP_S = float(os.environ.get("EXERCISE_TAG_GAP_S", "2"))   # pause between tag calls (no YouTube involved)
 REFRESH_PER_TICK = 3           # re-fetch captions / a better file for older rows when the queue is empty
 
 YT_RE = re.compile(
@@ -368,8 +377,9 @@ def _claude_cmd(host: str) -> list[str]:
     return ["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", host, remote]
 
 
-def judge(prompt: str, vid: str) -> dict:
-    """ONE stateless Sonnet call per video (on the first host that can run it). A ledger line per call."""
+def _claude(prompt: str, what: str, parse):
+    """ONE stateless Sonnet call on the first host that can run it -> (parse(result), host).
+    Exactly one ledger line per call made ("<what> on <host>"); failed calls count too."""
     problems = []
     for host in [h for h in CLAUDE_HOSTS if h not in _dead_hosts]:
         usd, ok, called = 0.0, False, True
@@ -394,14 +404,154 @@ def judge(prompt: str, vid: str) -> dict:
                     problems.append(f"{host}: login ended")
                     continue
                 raise RuntimeError(f"claude error on {host}: {res[:300]}")
-            v = parse_verdict(out.get("result") or "")
+            v = parse(out.get("result") or "")
             ok = True
-            v["host"] = host
-            return v
+            return v, host
         finally:
             if called:                                            # failed calls count too
-                ledger_add(usd, "sonnet", ok, f"judge {vid} on {host}")
+                ledger_add(usd, "sonnet", ok, f"{what} on {host}")
     raise ClaudeUnavailable("; ".join(problems) or "no claude host left this tick")
+
+
+def judge(prompt: str, vid: str) -> dict:
+    """ONE stateless Sonnet call per video (on the first host that can run it). A ledger line per call."""
+    v, host = _claude(prompt, f"judge {vid}", parse_verdict)
+    v["host"] = host
+    return v
+
+
+# ---------- 4. shape: tags against the run-time vocabulary ----------
+def _jlist(v) -> list:
+    if isinstance(v, list):
+        return v
+    try:
+        x = json.loads(v) if v else []
+    except (TypeError, ValueError):
+        return [v]
+    return x if isinstance(x, list) else [x]
+
+
+def build_tag_prompt(vocab: dict, row) -> str:
+    """Prompt file + the vocabulary's context + the vocabulary (built now) + the video's stored fields."""
+    parts = [TAG_PROMPT_FILE.read_text().rstrip(), ""]
+    if vocab.get("context"):
+        parts += ["Context:", str(vocab["context"]).strip(), ""]
+    parts.append("Vocabulary:")
+    for f in vocab.get("facets") or []:
+        parts.append(f"\nFacet {f['key']} ({f.get('label') or f['key']}), max {exercise_shape.facet_max(f)}"
+                     + (f": {f['hint']}" if f.get("hint") else ""))
+        for it in f.get("items") or []:
+            parts.append(f"- {it['slug']}: {it.get('label') or it['slug']}"
+                         + (f" — {it['hint']}" if it.get("hint") else ""))
+    d = dict(row)
+    parts += ["", "The video:", f"Title: {d.get('title')}", f"Channel: {d.get('channel')}",
+              f"Length: {d.get('duration_s')} s", f"Category: {d.get('category')}",
+              f"Summary: {d.get('summary') or ''}",
+              "Key points: " + "; ".join(str(x) for x in _jlist(d.get("key_points"))),
+              "Equipment: " + ", ".join(str(x) for x in _jlist(d.get("equipment")))]
+    return "\n".join(parts)
+
+
+def parse_tags(text: str, vocab: dict) -> dict:
+    """The model's reply -> {facet key: [slug, ...]} for EVERY facet; unknown slugs and duplicates dropped,
+    capped at the facet's max. Raises ValueError when there is no JSON object."""
+    t = (text or "").strip()
+    t = re.sub(r"^```(?:json)?\s*|\s*```$", "", t)
+    a, b = t.find("{"), t.rfind("}")
+    if a < 0 or b < a:
+        raise ValueError(f"no JSON object in reply: {t[:200]!r}")
+    v = json.loads(t[a:b + 1])
+    if not isinstance(v, dict):
+        raise ValueError("reply is not a JSON object")
+    out = {}
+    for f in vocab.get("facets") or []:
+        known = {it["slug"] for it in f.get("items") or []}
+        got = v.get(f["key"])
+        if got is None:
+            got = []
+        elif not isinstance(got, list):
+            got = [got]
+        keep = []
+        for x in got:
+            if isinstance(x, str) and x in known and x not in keep:
+                keep.append(x)
+        out[f["key"]] = keep[:exercise_shape.facet_max(f)]
+    return out
+
+
+def tag(prompt: str, vid: str, vocab: dict | None = None) -> dict:
+    """ONE Sonnet tag call (same runner, ledger line "tag <vid> on <host>") -> parsed tags."""
+    vocab = vocab if vocab is not None else exercise_shape.load_vocab()
+    if vocab is None:
+        raise ValueError("no vocabulary file")
+    tags, _host = _claude(prompt, f"tag {vid}", lambda text: parse_tags(text, vocab))
+    return tags
+
+
+def tag_one(conn, row) -> str:
+    """Tag one row: 'tagged' | 'no-vocab' | 'cap:<why>' | 'tag-failed' | 'waiting-claude'. Never touches status."""
+    vocab = exercise_shape.load_vocab()
+    if vocab is None:
+        return "no-vocab"
+    ok, why = may_spend()
+    if not ok:
+        return "cap:" + why
+    vid = row["id"]
+    row = exercise_db.get(conn, vid) or row
+    try:
+        tags = tag(build_tag_prompt(vocab, row), vid, vocab)
+    except ClaudeUnavailable as e:
+        exercise_db.update(conn, vid, tag_next=time.time() + 1800)
+        log(f"{vid}: tag: claude unavailable ({e}); retry in 30 min, try not counted")
+        return "waiting-claude"
+    except Exception as e:  # noqa: BLE001 - a failed tag backs off, never fails the video
+        tries = (row["tag_tries"] or 0) + 1
+        wait = 1800 * 2 ** tries
+        exercise_db.update(conn, vid, tag_tries=tries, tag_next=time.time() + wait)
+        log(f"{vid}: tag try {tries} failed, next in {wait // 60} min: {type(e).__name__}: {e}"[:400])
+        return "tag-failed"
+    exercise_db.update(conn, vid, tags=json.dumps(tags), tags_version=str(vocab.get("version") or ""),
+                       tagged_at=time.time())
+    log(f"{vid}: tagged ({sum(len(x) for x in tags.values())} tags, vocab {vocab.get('version')!r})")
+    return "tagged"
+
+
+TAG_STOP = ("cap:", "waiting-claude", "no-vocab")
+
+
+def tag_rows(conn, rows, keep_going=lambda: True, out=None) -> dict:
+    """tag_one per row, TAG_GAP_S apart; stops at the first cap / waiting-claude / no-vocab."""
+    res = {}
+    for i, row in enumerate(rows):
+        if not keep_going():
+            break
+        if i:
+            time.sleep(TAG_GAP_S)
+        r = tag_one(conn, row)
+        res[row["id"]] = r
+        if out:
+            out(f"{row['id']} {r}")
+        if r.startswith(TAG_STOP):
+            break
+    return res
+
+
+def tag_all(conn, retag: bool = False, all_rows: bool = False, out=print) -> dict:
+    """CLI: kept rows with no tags (--tag-all), + other vocab versions (--retag), every kept row (--retag --all).
+    Ignores tag_next / tag_tries; respects the cap. Prints `<id> <result>` per video (never titles)."""
+    vocab = exercise_shape.load_vocab()
+    if vocab is None:
+        out(f"no vocabulary file ({exercise_shape.VOCAB_PATH}): nothing to tag")
+        return {}
+    q, args = "SELECT * FROM videos WHERE status='kept'", []
+    if retag and not all_rows:
+        q += " AND (tags IS NULL OR COALESCE(tags_version,'') != ?)"
+        args.append(str(vocab.get("version") or ""))
+    elif not retag:
+        q += " AND tags IS NULL"
+    rows = conn.execute(q + " ORDER BY COALESCE(done_at,0) DESC, id", args).fetchall()
+    _dead_hosts.clear()
+    return tag_rows(conn, rows, out=out)
 
 
 # ---------- telegram (one line per telegram-sourced video) ----------
@@ -508,6 +658,10 @@ def _process_one(conn, row, work: Path) -> str:
         return "skipped"
     _store_file(conn, vid, work)
     exercise_db.update(conn, vid, status="kept", done_at=time.time(), error=None)
+    try:                                   # tagging never changes the kept result
+        tag_one(conn, exercise_db.get(conn, vid))
+    except Exception as e:  # noqa: BLE001
+        log(f"{vid}: tag after keep failed: {type(e).__name__}: {e}"[:400])
     return "kept"
 
 
@@ -564,6 +718,7 @@ def process(conn, limit: int | None = None, refresh: int = REFRESH_PER_TICK, row
             keep_going=lambda: True) -> dict:
     res = {}
     _dead_hosts.clear()
+    catch_up = rows is None                # the window passes rows: the per-row hook is enough there
     if rows is None:
         if limit is None:
             limit = BACKLOG_PER_TICK if exercise_db.pending_count(conn) > BACKLOG_AT else PER_TICK
@@ -600,6 +755,12 @@ def process(conn, limit: int | None = None, refresh: int = REFRESH_PER_TICK, row
             if r.startswith("cap:"):
                 break
             time.sleep(GAP_S)
+    if catch_up and keep_going() and exercise_shape.load_vocab() is not None:
+        try:
+            for vid, r in tag_rows(conn, exercise_db.need_tags(conn, TAG_PER_TICK), keep_going).items():
+                res[f"{vid}:tag"] = r
+        except Exception as e:  # noqa: BLE001 - the catch-up never fails the tick
+            log(f"tag catch-up failed: {type(e).__name__}: {e}"[:400])
     return res
 
 
@@ -731,7 +892,20 @@ def main(argv=None) -> int:
     ap.add_argument("--mark-test", action="append", default=[], metavar="ID", help="mark a row as a test row")
     ap.add_argument("--window", action="store_true", help="run the Thursday-evening backfill window (if inside it)")
     ap.add_argument("--window-dry-run", action="store_true", help="print what the next window would take; no calls")
+    ap.add_argument("--tag-all", action="store_true", help="tag every kept row that has no tags (cap respected)")
+    ap.add_argument("--retag", action="store_true",
+                    help="like --tag-all, plus kept rows tagged with another vocabulary version")
+    ap.add_argument("--all", action="store_true", help="with --retag: every kept row")
     a = ap.parse_args(argv)
+    if a.all and not a.retag:
+        ap.error("--all goes with --retag")
+    if a.tag_all or a.retag:
+        lock = _take_lock(block=True)       # the tick's lock: never alongside a tick
+        try:
+            tag_all(exercise_db.connect(), retag=a.retag, all_rows=a.all)
+        finally:
+            lock.close()
+        return 0
     if a.window_dry_run:
         print(window_dry_run(exercise_db.connect()))
         return 0

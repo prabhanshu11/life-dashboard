@@ -17,6 +17,7 @@ os.environ.setdefault("CAMERA_API", "http://127.0.0.1:9")
 
 import exercise_db  # noqa: E402
 import exercise_pipeline as ep  # noqa: E402
+import exercise_shape  # noqa: E402
 
 
 @pytest.fixture
@@ -28,6 +29,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(ep, "MEDIA_DIR", tmp_path / "not-a-mount/media")
     monkeypatch.setattr(ep, "tg_send", lambda text: True)
     monkeypatch.setattr(ep, "GAP_S", 0)
+    monkeypatch.setattr(exercise_shape, "VOCAB_PATH", tmp_path / "no-vocab.json")   # never the real vocabulary
     return tmp_path
 
 

@@ -5,6 +5,8 @@ POST /api/exercise/candidates        {source: like|telegram|saved, videos:[{id, 
                                       position?, shared_at?, message_id?}]} (likes reader, Saved Messages ingest)
 POST /api/exercise/process           start one pipeline tick now (detached; the tick holds a lock)
 GET  /exercise/media/{id}            the downloaded mp4, HTTP Range supported (FileResponse)
+GET  /api/exercise/shape             {vocab: the run-time vocabulary without context/hints, or null, state}
+POST /api/exercise/state             {facet, slug, value: "on"|"off"|null} -> {state} (append-only history)
 The page itself (/exercise) is served from calendar_api.py through render_page().
 """
 from __future__ import annotations
@@ -14,7 +16,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
@@ -22,6 +24,7 @@ from pydantic import BaseModel
 
 import exercise_db
 import exercise_pipeline
+import exercise_shape
 
 router = APIRouter()
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -67,6 +70,42 @@ def exercise_list(status: Optional[str] = None, include_test: bool = False) -> d
         conn.close()
     out["categories"] = sorted({v["category"] for v in out["videos"] if v["status"] == "kept" and v["category"]})
     return out
+
+
+class StateSet(BaseModel):
+    facet: str
+    slug: str
+    value: Any = None                     # "on" | "off" | null (back to the default)
+
+
+@router.get("/api/exercise/shape")
+def exercise_shape_get() -> dict:
+    conn = exercise_db.connect()
+    try:
+        state = exercise_db.current_state(conn)
+    finally:
+        conn.close()
+    return {"vocab": exercise_shape.public_vocab(exercise_shape.load_vocab()), "state": state}
+
+
+@router.post("/api/exercise/state")
+def exercise_state_set(body: StateSet) -> dict:
+    vocab = exercise_shape.load_vocab()
+    if vocab is None:
+        raise HTTPException(400, "no vocabulary")
+    facet = exercise_shape.find_facet(vocab, body.facet)
+    if facet is None or not facet.get("stateful"):
+        raise HTTPException(400, "facet unknown or not stateful")
+    if body.slug not in {it["slug"] for it in facet.get("items") or []}:
+        raise HTTPException(400, "slug is not an item of that facet")
+    if body.value is not None and body.value not in exercise_shape.STATE_VALUES:
+        raise HTTPException(400, "value must be on, off or null")
+    conn = exercise_db.connect()
+    try:
+        exercise_db.set_state(conn, body.facet, body.slug, body.value)
+        return {"state": exercise_db.current_state(conn)}
+    finally:
+        conn.close()
 
 
 @router.post("/api/exercise/candidates")
