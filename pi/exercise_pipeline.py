@@ -193,6 +193,7 @@ def fetch_meta(vid: str, work: Path) -> tuple[dict, str]:
         info = json.loads(r.stdout)
     except ValueError:
         raise RuntimeError(f"yt-dlp metadata failed (rc {r.returncode}): {(r.stderr or r.stdout)[-400:]}")
+    (work / f"{vid}.yt.json").write_text(r.stdout)     # reused by download() in the same tick
     # Captions are a second, optional call: YouTube answers caption requests with 429 often
     # (seen 2026-12-18); then the verdict is made from title + description and says so.
     langs = set(info.get("subtitles") or {}) | set(info.get("automatic_captions") or {})
@@ -211,19 +212,32 @@ def fetch_meta(vid: str, work: Path) -> tuple[dict, str]:
     return info, text
 
 
-def download(vid: str) -> Path:
+def download(vid: str, info_json: Path | None = None) -> Path:
+    """<= 720p mp4 into MEDIA_DIR. With the info JSON fetched seconds earlier in this tick the
+    stream URLs are reused (--load-info-json), so YouTube sees no second extraction: its "Sign in to
+    confirm you're not a bot" answer hit the second extraction on 2 of 3 videos on 2026-12-18.
+    Then the URL with the default clients, then the mweb client."""
     if not os.path.ismount(MOUNT):
         raise RuntimeError(f"{MOUNT} is not a mountpoint: refusing to download (never the SSD or /mnt/external)")
     MEDIA_DIR.mkdir(parents=True, exist_ok=True)
-    r = _run([*YTDLP, "-f", FORMAT, "--merge-output-format", "mp4", "--no-playlist",
-              "-o", str(MEDIA_DIR / "%(id)s.%(ext)s"), f"https://www.youtube.com/watch?v={vid}"], timeout=1800)
-    out = MEDIA_DIR / f"{vid}.mp4"
-    if not out.exists():
+    common = [*YTDLP, "-f", FORMAT, "--merge-output-format", "mp4", "--no-playlist",
+              "-o", str(MEDIA_DIR / "%(id)s.%(ext)s")]
+    url = f"https://www.youtube.com/watch?v={vid}"
+    # Last resort: the mweb player client still offered format 18 (360p progressive mp4) while the
+    # default clients were bot-checked down to storyboards only (measured 2026-12-18 11:3x).
+    tries = ([["--load-info-json", str(info_json)]] if info_json and info_json.exists() else []) + \
+        [[url], ["--extractor-args", "youtube:player_client=mweb", url]]
+    errs = []
+    for t in tries:
+        r = _run([*common, *t], timeout=1800)
+        out = MEDIA_DIR / f"{vid}.mp4"
+        if out.exists():
+            return out
         cands = [p for p in MEDIA_DIR.glob(f"{vid}.*") if p.suffix in (".mp4", ".webm", ".mkv")]
-        if not cands:
-            raise RuntimeError(f"download failed (rc {r.returncode}): {(r.stderr or r.stdout)[-400:]}")
-        out = cands[0]
-    return out
+        if cands:
+            return cands[0]
+        errs.append(f"rc {r.returncode}: {(r.stderr or r.stdout)[-300:]}")
+    raise RuntimeError("download failed: " + " | ".join(errs))
 
 
 # ---------- the one claude call ----------
@@ -353,6 +367,11 @@ def _fail(conn, row, err: str) -> None:
 
 
 def process_one(conn, row) -> str:
+    with tempfile.TemporaryDirectory(prefix=f"exf-{row['id']}-") as tmp:
+        return _process_one(conn, row, Path(tmp))
+
+
+def _process_one(conn, row, work: Path) -> str:
     vid = row["id"]
     if not row["judged"]:
         if not [h for h in CLAUDE_HOSTS if h not in _dead_hosts]:
@@ -360,30 +379,29 @@ def process_one(conn, row) -> str:
         ok, why = may_spend()
         if not ok:
             return "cap:" + why
-        with tempfile.TemporaryDirectory(prefix=f"exf-{vid}-") as tmp:
-            info, transcript = fetch_meta(vid, Path(tmp))
-            fields = {"title": info.get("title"), "channel": info.get("channel") or info.get("uploader"),
-                      "duration_s": exercise_db._int(info.get("duration")),
-                      "description": (info.get("description") or "")[:5000]}
-            exercise_db.update(conn, vid, **fields)
-            v = judge(build_prompt(info, transcript), vid)
-            log(f"{vid}: judged on {v['host']}")
-            exercise_db.update(conn, vid, judged=1, keep=int(v["keep"]), category=v["category"],
-                               reason=v["reason"], summary=v["summary"], key_points=json.dumps(v["key_points"]),
-                               equipment=json.dumps(v["equipment"]),
-                               judged_from="transcript" if transcript else "title+description", error=None)
-            if v["keep"] and transcript:
-                if not os.path.ismount(MOUNT):
-                    raise RuntimeError(f"{MOUNT} is not a mountpoint: transcript not stored")
-                MEDIA_DIR.mkdir(parents=True, exist_ok=True)
-                (MEDIA_DIR / f"{vid}.transcript.txt").write_text(transcript + "\n")
-                exercise_db.update(conn, vid, transcript_path=str(MEDIA_DIR / f"{vid}.transcript.txt"))
+        info, transcript = fetch_meta(vid, work)
+        fields = {"title": info.get("title"), "channel": info.get("channel") or info.get("uploader"),
+                  "duration_s": exercise_db._int(info.get("duration")),
+                  "description": (info.get("description") or "")[:5000]}
+        exercise_db.update(conn, vid, **fields)
+        v = judge(build_prompt(info, transcript), vid)
+        log(f"{vid}: judged on {v['host']}")
+        exercise_db.update(conn, vid, judged=1, keep=int(v["keep"]), category=v["category"],
+                           reason=v["reason"], summary=v["summary"], key_points=json.dumps(v["key_points"]),
+                           equipment=json.dumps(v["equipment"]),
+                           judged_from="transcript" if transcript else "title+description", error=None)
+        if v["keep"] and transcript:
+            if not os.path.ismount(MOUNT):
+                raise RuntimeError(f"{MOUNT} is not a mountpoint: transcript not stored")
+            MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+            (MEDIA_DIR / f"{vid}.transcript.txt").write_text(transcript + "\n")
+            exercise_db.update(conn, vid, transcript_path=str(MEDIA_DIR / f"{vid}.transcript.txt"))
         row = exercise_db.get(conn, vid)
         log(f"{vid}: judged keep={bool(row['keep'])} category={row['category']!r} ({row['judged_from']})")
     if not row["keep"]:
         exercise_db.update(conn, vid, status="skipped", done_at=time.time(), error=None)
         return "skipped"
-    out = download(vid)
+    out = download(vid, work / f"{vid}.yt.json")
     meta = {"source": f"https://www.youtube.com/watch?v={vid}", "pipeline": PIPELINE,
             "created": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
             "url": f"https://www.youtube.com/watch?v={vid}", "id": vid, "title": row["title"],
