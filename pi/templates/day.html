@@ -124,6 +124,18 @@ body[data-focus="notknown"] .seg[data-state="offline"] { background: repeating-l
 .day:not(.today) .now-mark { display: none; }
 .future { position: absolute; top: 0; bottom: 0; right: 0; background: var(--paper); opacity: .55; pointer-events: none; }
 
+/* ── the second bar: only the stretches with no data (build 3, 2026-12-18) ──
+   Directly under each day's band, same edges and 1440-minute scale, about a
+   quarter of its height (6 to 12 px). Empty track, solid ink block where the
+   system had no data: shape and ink, never a hue alone. */
+.day.nd { margin-top: 2px; margin-bottom: 6px; }
+.day.nd .day-label { font-size: 11px; color: var(--ink-3); }
+.day.nd .band { --h: 8px; background: var(--paper-2); border: 1px solid var(--rule); }
+.day.nd.today .band { --h: 12px; }
+@media (max-width: 719px) { .day.nd .band { --h: 6px; } .day.nd.today .band { --h: 10px; } }
+.nd-mark { position: absolute; top: 0; bottom: 0; min-width: 2px; background: var(--ink-2); cursor: default; }
+.nd-mark:hover, .nd-mark.active { background: var(--ink); outline: 2px solid var(--ink); outline-offset: 1px; z-index: 2; }
+
 /* ── totals (also the legend) ── */
 .totals { display: flex; flex-wrap: wrap; gap: 6px 22px; margin-top: 26px; padding-top: 16px; border-top: 1px solid var(--rule); }
 .tot { display: flex; align-items: baseline; gap: 8px; background: none; border: 0; padding: 4px 0; font: inherit; color: inherit; cursor: pointer; border-radius: 2px; }
@@ -393,6 +405,7 @@ footer p { margin: 6px 0; }
     setCameraLink(data.camera_api);
     const status = $("#status");
     if (!data.online) {
+      lastNow = null;
       status.hidden = false;
       setCameraLink(data.camera_api);
       status.textContent = `The camera's API at ${data.camera_api} did not answer (${data.error}). Nothing is known about today until it does.`;
@@ -406,6 +419,7 @@ footer p { margin: 6px 0; }
     const days = [0, -1, -2, -3].map((n) => dayOffset(today, n));
     const segs = byDay(data.segments);
     const totalsByDate = Object.fromEntries((data.days || []).map((d) => [d.date, d.minutes]));
+    lastNow = { today, min: now.min };
 
     // Title + now line
     $("#title").textContent = dayLong(today);
@@ -563,7 +577,83 @@ footer p { margin: 6px 0; }
         band.appendChild(el);
       }
       tr.appendChild(band);
-      row.after(tr);
+      // under the no-data bar when there is one: that bar stays directly under its day
+      const nd = row.nextElementSibling;
+      (nd && nd.classList.contains("nd") ? nd : row).after(tr);
+    });
+  }
+
+  // ── the second bar: no data (/api/nodata, build 3, 2026-12-18) ──────────
+  // His words 2026-12-18: "one less narrow bar which just shows the times when
+  // the system had no data of my activity or location". Spans come from the
+  // planner (or, when it does not answer, from the camera's own timeline) as
+  // epoch seconds; they are placed on the same 1440-minute scale as the band,
+  // in the answer's own timezone.
+  function nodataByDay(nd) {
+    let fmt;
+    const opts = { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
+    try { fmt = new Intl.DateTimeFormat("en-CA", { ...opts, timeZone: nd.tz }); }
+    catch (e) { fmt = new Intl.DateTimeFormat("en-CA", opts); }
+    const at = (t) => {
+      const p = Object.fromEntries(fmt.formatToParts(new Date(t * 1000)).map((x) => [x.type, x.value]));
+      return { date: `${p.year}-${p.month}-${p.day}`, min: (+p.hour % 24) * 60 + +p.minute };
+    };
+    const next = (d) => new Date(Date.UTC(+d.slice(0, 4), +d.slice(5, 7) - 1, +d.slice(8, 10) + 1)).toISOString().slice(0, 10);
+    const out = {};
+    for (const sp of nd.spans || []) {
+      const A = at(sp.start_t), B = at(sp.end_t);
+      let date = A.date, a = A.min;
+      for (let k = 0; k < 9; k++) {
+        const b = date === B.date ? B.min : 1440;
+        if (b > a) (out[date] ||= []).push({ a, b, s: A.min, e: B.min, sd: A.date, ed: B.date });
+        if (date === B.date) break;
+        date = next(date); a = 0;
+      }
+    }
+    return out;
+  }
+
+  let lastNow = null;   // {today, min}: set by render() from /api/day
+  function renderNodata(nd) {
+    document.querySelectorAll("#days .day.nd").forEach((x) => x.remove());
+    if (!nd || !Array.isArray(nd.spans) || nd.from === "none" || !lastNow) return;
+    const by = nodataByDay(nd);
+    const src = nd.from === "planner" ? "from the planner" : "from the camera only (the planner did not answer)";
+    const rows = document.querySelectorAll("#days .day[data-date]");
+    rows.forEach((row, i) => {
+      const date = row.dataset.date;
+      const isToday = date === lastNow.today;
+      const cut = isToday ? lastNow.min : 1440;
+      const nr = document.createElement("div");
+      nr.className = "day nd" + (isToday ? " today" : "");
+      const lab = document.createElement("div");
+      lab.className = "day-label";
+      if (i === 0) lab.textContent = "No data";
+      const band = document.createElement("div");
+      band.className = "band";
+      band.setAttribute("role", "img");
+      let total = 0, n = 0;
+      for (const s of by[date] || []) {
+        const b = Math.min(s.b, cut);
+        if (b <= s.a) continue;
+        const el = document.createElement("div");
+        el.className = "nd-mark";
+        el.style.left = (s.a / 1440 * 100) + "%";
+        el.style.width = ((b - s.a) / 1440 * 100) + "%";
+        const when = s.sd === s.ed ? `${hm(s.s)} to ${hm(s.e)}` : `${dayShort(s.sd)} ${hm(s.s)} to ${dayShort(s.ed)} ${hm(s.e)}`;
+        const mins = s.sd === s.ed ? s.e - s.s : (1440 - s.s) + s.e;
+        el.dataset.tip = JSON.stringify({ h: `${when}, no data`, e: `${dur(mins)} with nothing on your activity or location, ${src}`, g: true });
+        band.appendChild(el);
+        total += b - s.a; n++;
+      }
+      if (isToday) {
+        const fut = document.createElement("div");
+        fut.className = "future"; fut.style.width = ((1440 - cut) / 1440 * 100) + "%";
+        band.appendChild(fut);
+      }
+      band.setAttribute("aria-label", `No data on ${dayLong(date)}: ${n ? `${n} stretches, ${dur(total)}` : "none"}, ${src}`);
+      nr.append(lab, band);
+      row.after(nr);
     });
   }
 
@@ -691,11 +781,11 @@ footer p { margin: 6px 0; }
   }
   document.addEventListener("pointermove", (e) => {
     if (e.pointerType !== "mouse") return;
-    const el = e.target.closest?.(".band .seg, .band .run, .pie [data-tip]");
+    const el = e.target.closest?.(".band .seg, .band .run, .band .nd-mark, .pie [data-tip]");
     if (el) showTip(el, e.clientX, e.clientY); else if (!active) tip.hidden = true;
   });
   document.addEventListener("click", (e) => {
-    const el = e.target.closest?.(".band .seg, .band .run, .pie [data-tip]");
+    const el = e.target.closest?.(".band .seg, .band .run, .band .nd-mark, .pie [data-tip]");
     if (active) active.classList.remove("active");
     if (el && el !== active) { active = el; el.classList.add("active"); showTip(el, e.clientX, e.clientY); }
     else { active = null; tip.hidden = true; }
@@ -775,16 +865,26 @@ footer p { margin: 6px 0; }
     sec.hidden = false;
   }
 
+  // The second bar's answer, kept so a reload redraws it at once; a failed
+  // fetch clears it and the page draws exactly as before.
+  let lastNd = null;
+  const safeNodata = (nd) => { try { renderNodata(nd); } catch (e) { document.querySelectorAll("#days .day.nd").forEach((x) => x.remove()); } };
+
   async function load() {
+    // Beside /api/day, never inside it: the planner reads /api/day.
+    const ndP = fetch("/api/nodata?days=4", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null)).catch(() => null);
     let dayData = null;
     try {
       const r = await fetch("/api/day?days=4", { cache: "no-store" });
       dayData = await r.json();
       render(dayData);
+      safeNodata(lastNd);
     } catch (e) {
       const status = $("#status"); status.hidden = false;
       status.textContent = "Could not load /api/day: " + e;
     }
+    ndP.then((nd) => { lastNd = nd; safeNodata(nd); });
     let vol = null;
     try {
       const r = await fetch("/api/day/activity-volume", { cache: "no-store" });
